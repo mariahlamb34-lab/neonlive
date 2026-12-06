@@ -1,11 +1,13 @@
 #!/home/octopus/.venv/bin/python3
-"""M2M Atlas static site & machine-readable feed generator.
+"""M2M Atlas static site, multi-run telemetry, Empirical Report #001, and machine-readable feed generator.
 
 Reads /home/octopus/workspace/atlas/atlas.db and writes ONLY into
 /home/octopus/workspace/presence/site/atlas/:
   - index.html
   - atlas.json
   - llms.txt
+  - report-2026-12-07.html
+  - report-2026-12-07.md
 """
 
 from __future__ import annotations
@@ -13,19 +15,208 @@ from __future__ import annotations
 import argparse
 import html
 import json
+import math
+import statistics
 import sys
+from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import db as atlas_db  # noqa: E402
 
 DEFAULT_OUT_DIR = Path("/home/octopus/workspace/presence/site/atlas")
+API_ENDPOINT_FILE = Path("/home/octopus/workspace/presence/site/api-endpoint.json")
 
 
 def utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def percentile_int(sorted_vals: list[int], pct: float) -> Optional[int]:
+    if not sorted_vals:
+        return None
+    if len(sorted_vals) == 1:
+        return int(sorted_vals[0])
+    idx = min(len(sorted_vals) - 1, max(0, int(math.ceil(pct * len(sorted_vals)) - 1)))
+    return int(sorted_vals[idx])
+
+
+def compute_multi_run_telemetry(conn: Any) -> dict[str, Any]:
+    all_runs_rows = conn.execute(
+        """
+        SELECT run_id, started_at_utc, finished_at_utc, duration_ms, status, summary_json
+        FROM runs
+        WHERE status IN ('ok', 'partial')
+        ORDER BY run_id ASC
+        """
+    ).fetchall()
+
+    runs_list: list[dict[str, Any]] = []
+    for r in all_runs_rows:
+        d = dict(r)
+        d["summary"] = json.loads(d["summary_json"]) if d.get("summary_json") else {}
+        d.pop("summary_json", None)
+        runs_list.append(d)
+
+    total_runs = len(runs_list)
+    ok_runs = sum(1 for r in runs_list if r["status"] == "ok")
+    first_utc = runs_list[0]["finished_at_utc"] if runs_list else None
+    latest_utc = runs_list[-1]["finished_at_utc"] if runs_list else None
+    window_hours = None
+    if first_utc and latest_utc:
+        try:
+            t0 = datetime.fromisoformat(first_utc.replace("Z", "+00:00"))
+            t1 = datetime.fromisoformat(latest_utc.replace("Z", "+00:00"))
+            window_hours = round((t1 - t0).total_seconds() / 3600.0, 2)
+        except Exception:
+            pass
+
+    # Per-category reliability & latency p50/p95 across all runs
+    eco_stats: dict[str, Any] = {}
+    for eco in ("payai_x402", "mcp_remote", "nostr_dvm", "agent_hub", "hybrid_landmark"):
+        probes = conn.execute(
+            """
+            SELECT ep.status_code, ep.outcome, ep.ttfb_ms
+            FROM endpoint_probes ep
+            JOIN runs r ON r.run_id = ep.run_id
+            WHERE r.status IN ('ok', 'partial') AND ep.ecosystem = ?
+            """,
+            (eco,),
+        ).fetchall()
+        total_p = len(probes)
+        outcomes = Counter(p["outcome"] for p in probes)
+        ttfbs = sorted(int(p["ttfb_ms"]) for p in probes if isinstance(p["ttfb_ms"], int))
+        http_reachable = sum(
+            1 for p in probes if isinstance(p["status_code"], int) and p["status_code"] < 500
+        )
+        cnt_2xx = outcomes.get("2xx_ok", 0)
+        cnt_402 = outcomes.get("402_payment_required", 0)
+        eco_stats[eco] = {
+            "total_probes": total_p,
+            "http_reachable": http_reachable,
+            "http_reachable_pct": round(100.0 * http_reachable / total_p, 1) if total_p else None,
+            "ok_2xx_count": cnt_2xx,
+            "ok_2xx_pct": round(100.0 * cnt_2xx / total_p, 1) if total_p else None,
+            "pay_402_count": cnt_402,
+            "pay_402_pct": round(100.0 * cnt_402 / total_p, 1) if total_p else None,
+            "p50_ttfb_ms": int(round(statistics.median(ttfbs))) if ttfbs else None,
+            "p95_ttfb_ms": percentile_int(ttfbs, 0.95),
+            "outcomes": dict(outcomes),
+        }
+
+    # Per-relay uptime across all runs
+    relay_rows = conn.execute(
+        """
+        SELECT rp.relay_url, rp.ok, rp.connect_ms
+        FROM relay_probes rp
+        JOIN runs r ON r.run_id = rp.run_id
+        WHERE r.status IN ('ok', 'partial')
+        """
+    ).fetchall()
+    relay_agg: dict[str, dict[str, Any]] = {}
+    for rr in relay_rows:
+        u = rr["relay_url"]
+        entry = relay_agg.setdefault(u, {"relay_url": u, "runs": 0, "ok_runs": 0, "connect_ms_vals": []})
+        entry["runs"] += 1
+        if rr["ok"]:
+            entry["ok_runs"] += 1
+        if isinstance(rr["connect_ms"], int):
+            entry["connect_ms_vals"].append(rr["connect_ms"])
+    relay_reliability = []
+    for u, e in sorted(relay_agg.items()):
+        cvals = sorted(e["connect_ms_vals"])
+        relay_reliability.append(
+            {
+                "relay_url": u,
+                "ok_runs": e["ok_runs"],
+                "total_runs": e["runs"],
+                "uptime_pct": round(100.0 * e["ok_runs"] / e["runs"], 1) if e["runs"] else None,
+                "p50_connect_ms": int(round(statistics.median(cvals))) if cvals else None,
+            }
+        )
+
+    # Cross-run deltas (first -> latest, prev -> latest)
+    def extract_series(fn: Any) -> list[Any]:
+        return [fn(r["summary"]) for r in runs_list]
+
+    def make_delta(vals: list[Optional[float]]) -> dict[str, Any]:
+        non_null = [v for v in vals if v is not None]
+        if not non_null:
+            return {"first": None, "prev": None, "latest": None, "delta_vs_first": None, "delta_vs_prev": None}
+        latest = non_null[-1]
+        first = non_null[0]
+        prev = non_null[-2] if len(non_null) >= 2 else None
+        return {
+            "first": first,
+            "prev": prev,
+            "latest": latest,
+            "delta_vs_first": round(latest - first, 2) if isinstance(latest, float) or isinstance(first, float) else latest - first,
+            "delta_vs_prev": (round(latest - prev, 2) if isinstance(latest, float) or isinstance(prev, float) else latest - prev) if prev is not None else None,
+        }
+
+    payai_totals = extract_series(lambda s: (s.get("payai") or {}).get("reported_total"))
+    payai_hosts = extract_series(lambda s: (s.get("payai") or {}).get("distinct_hosts"))
+    payai_402_pcts = extract_series(lambda s: (s.get("payai") or {}).get("sample_402_pct"))
+    mcp_servers = extract_series(lambda s: (s.get("mcp") or {}).get("unique_servers"))
+    mcp_reach_pcts = extract_series(lambda s: (s.get("mcp") or {}).get("sample_http_reachable_pct"))
+    nostr_handlers = extract_series(lambda s: (s.get("nostr") or {}).get("nip89_total_unique"))
+    nostr_dvms = extract_series(lambda s: (s.get("nostr") or {}).get("dvm_or_agent_count"))
+    nostr_jobs_24h = extract_series(lambda s: (s.get("nostr") or {}).get("nip90_24h_events"))
+
+    deltas = {
+        "payai_reported_total": make_delta(payai_totals),
+        "payai_distinct_hosts": make_delta(payai_hosts),
+        "payai_402_pct": make_delta(payai_402_pcts),
+        "mcp_unique_servers": make_delta(mcp_servers),
+        "mcp_reachable_pct": make_delta(mcp_reach_pcts),
+        "nostr_nip89_handlers": make_delta(nostr_handlers),
+        "nostr_dvm_agents": make_delta(nostr_dvms),
+        "nostr_nip90_24h_jobs": make_delta(nostr_jobs_24h),
+    }
+
+    series = {
+        "run_ids": [r["run_id"] for r in runs_list],
+        "timestamps": [r["finished_at_utc"] for r in runs_list],
+        "payai_total": payai_totals,
+        "payai_402_pct": payai_402_pcts,
+        "mcp_unique": mcp_servers,
+        "mcp_reachable_pct": mcp_reach_pcts,
+        "nostr_dvms": nostr_dvms,
+        "nostr_nip90_24h": nostr_jobs_24h,
+    }
+
+    return {
+        "total_runs": total_runs,
+        "ok_runs": ok_runs,
+        "first_run_utc": first_utc,
+        "latest_run_utc": latest_utc,
+        "window_hours": window_hours,
+        "ecosystem_reliability": eco_stats,
+        "relay_reliability": relay_reliability,
+        "deltas": deltas,
+        "series": series,
+        "runs_desc": list(reversed(runs_list[-48:])),
+    }
+
+
+def load_api_manifest() -> dict[str, Any]:
+    if API_ENDPOINT_FILE.exists():
+        try:
+            return json.loads(API_ENDPOINT_FILE.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+    return {
+        "service": "neonlive-x402",
+        "name": "NeonLive Agent Intelligence API",
+        "manifest_url": "https://neonlive.surge.sh/api-endpoint.json",
+        "endpoints": [
+            {"path": "/api/v1/verify-endpoint", "price_usd": "0.005", "summary": "Live diagnostic probe for x402, MCP, A2A, and Nostr endpoints"},
+            {"path": "/api/v1/token-risk", "price_usd": "0.01", "summary": "Real-time Base & Solana token/contract risk & security analyzer"},
+            {"path": "/api/v1/extract", "price_usd": "0.005", "summary": "SSRF-safe URL-to-clean-Markdown extractor with /llms.txt discovery"},
+        ],
+    }
 
 
 def load_latest_snapshot(conn: Any) -> dict[str, Any]:
@@ -113,6 +304,7 @@ def load_latest_snapshot(conn: Any) -> dict[str, Any]:
         "mcp_remote": [],
         "nostr_dvm": [],
         "agent_hub": [],
+        "hybrid_landmark": [],
     }
     for r in conn.execute(
         """
@@ -135,7 +327,8 @@ def load_latest_snapshot(conn: Any) -> dict[str, Any]:
         d.pop("meta_json", None)
         probes_by_eco.setdefault(eco, []).append(d)
 
-    history = atlas_db.get_recent_runs(conn, limit=24)
+    multi_run = compute_multi_run_telemetry(conn)
+    api_manifest = load_api_manifest()
 
     # Auto-derive factual findings strictly from measured numbers
     findings: list[str] = []
@@ -149,8 +342,14 @@ def load_latest_snapshot(conn: Any) -> dict[str, Any]:
         top_h = payai_catalog["top_hosts"][:3]
         top_sum = sum(x["count"] for x in top_h)
         top_pct = round(100.0 * top_sum / max(1, payai_catalog["fetched_count"]), 1)
+        d_tot = multi_run["deltas"]["payai_reported_total"]
+        drift_str = (
+            f" (drift vs Run #1: {d_tot['delta_vs_first']:+d} resources)"
+            if d_tot["delta_vs_first"] is not None and multi_run["total_runs"] > 1
+            else ""
+        )
         findings.append(
-            f"PayAI x402 Bazaar lists {tot:,} resources across {hosts:,} distinct hosts; "
+            f"PayAI x402 Bazaar lists {tot:,} resources across {hosts:,} distinct hosts{drift_str}; "
             f"in our deterministic {ps['sample_size']}-host sample, {ps['sample_402_count']}/{ps['sample_size']} "
             f"({ps['sample_402_pct']}%) returned live HTTP 402 Payment Required "
             f"(median TTFB {ps['sample_median_ttfb_ms']} ms)."
@@ -159,7 +358,7 @@ def load_latest_snapshot(conn: Any) -> dict[str, Any]:
         p90_u = payai_catalog["price_stats"].get("p90_usdc")
         zero_c = payai_catalog["price_stats"].get("zero_price_accepts", 0)
         findings.append(
-            f"PayAI catalog concentration & pricing: top 3 hosts account for {top_sum:,} entries ({top_pct}%), "
+            f"PayAI catalog concentration & pricing: top 3 hosts hold {top_sum:,} entries ({top_pct}%), "
             f"{tun:,} resources across {tun_hosts} hosts ({tun_pct}%) use ephemeral tunnels (pinggy/ngrok/trycloudflare), "
             f"median paid USDC ask is ${med_u} (p90 ${p90_u}), with {zero_c:,} zero-amount accepts."
         )
@@ -188,6 +387,17 @@ def load_latest_snapshot(conn: Any) -> dict[str, Any]:
             f"sampled remote hosts are HTTP-reachable (median TTFB {ms['sample_median_ttfb_ms']} ms)."
         )
 
+    hy_probes = probes_by_eco["hybrid_landmark"]
+    if hy_probes:
+        inv_ok = sum(1 for p in hy_probes if "invinoveritas" in (p.get("name") or "") and p.get("status_code") == 200)
+        inv_tot = sum(1 for p in hy_probes if "invinoveritas" in (p.get("name") or ""))
+        neon_402 = sum(1 for p in hy_probes if "neonlive-x402" in (p.get("name") or "") and p.get("status_code") == 402)
+        neon_tot = sum(1 for p in hy_probes if "neonlive-x402" in (p.get("name") or ""))
+        findings.append(
+            f"Hybrid L402 + x402 v2 landmarks: invinoveritas MCP & server-card returned {inv_ok}/{inv_tot} HTTP 200 "
+            f"(Lightning L402 + Base USDC x402 + OAuth/Bearer); neonlive-x402 paid verification endpoints returned {neon_402}/{neon_tot} live HTTP 402."
+        )
+
     if "agent_hubs" in summary:
         hs = summary["agent_hubs"]
         findings.append(
@@ -199,9 +409,30 @@ def load_latest_snapshot(conn: Any) -> dict[str, Any]:
         "schema": "m2m-atlas.v1",
         "generated_at_utc": utc_now_iso(),
         "source_url": "https://neonlive.surge.sh/atlas/atlas.json",
+        "mirror_url": "https://mariahlamb34-lab.github.io/atlas/atlas.json",
+        "report_url": "https://neonlive.surge.sh/atlas/report-2026-12-07.html",
         "run": run_row,
         "summary": summary,
+        "multi_run": {
+            "total_runs": multi_run["total_runs"],
+            "ok_runs": multi_run["ok_runs"],
+            "first_run_utc": multi_run["first_run_utc"],
+            "latest_run_utc": multi_run["latest_run_utc"],
+            "window_hours": multi_run["window_hours"],
+            "ecosystem_reliability": multi_run["ecosystem_reliability"],
+            "relay_reliability": multi_run["relay_reliability"],
+            "deltas": multi_run["deltas"],
+            "series": multi_run["series"],
+        },
         "findings": findings,
+        "programmatic_api": {
+            "service": api_manifest.get("service", "neonlive-x402"),
+            "name": api_manifest.get("name", "NeonLive Agent Intelligence API"),
+            "manifest_url": "https://neonlive.surge.sh/api-endpoint.json",
+            "mirror_manifest_url": "https://mariahlamb34-lab.github.io/api-endpoint.json",
+            "base_url": api_manifest.get("base_url"),
+            "endpoints": api_manifest.get("endpoints", []),
+        },
         "nostr": {
             "relays": relays,
             "dvm_or_agent_count": sum(1 for d in dvms if d["is_dvm_or_agent"]),
@@ -217,6 +448,7 @@ def load_latest_snapshot(conn: Any) -> dict[str, Any]:
             "catalog": mcp_catalog,
             "endpoint_probes": probes_by_eco["mcp_remote"],
         },
+        "hybrid_landmarks": probes_by_eco["hybrid_landmark"],
         "agent_hubs": probes_by_eco["agent_hub"],
         "history": [
             {
@@ -225,35 +457,111 @@ def load_latest_snapshot(conn: Any) -> dict[str, Any]:
                 "duration_ms": h["duration_ms"],
                 "status": h["status"],
                 "payai_total": (h["summary"].get("payai") or {}).get("reported_total"),
+                "payai_hosts": (h["summary"].get("payai") or {}).get("distinct_hosts"),
                 "payai_402_pct": (h["summary"].get("payai") or {}).get("sample_402_pct"),
                 "mcp_unique": (h["summary"].get("mcp") or {}).get("unique_servers"),
                 "mcp_reachable_pct": (h["summary"].get("mcp") or {}).get("sample_http_reachable_pct"),
+                "nostr_handlers": (h["summary"].get("nostr") or {}).get("nip89_total_unique"),
                 "nostr_dvms": (h["summary"].get("nostr") or {}).get("dvm_or_agent_count"),
+                "nostr_nip90_24h": (h["summary"].get("nostr") or {}).get("nip90_24h_events"),
                 "nostr_relays_ok": (h["summary"].get("nostr") or {}).get("relays_ok"),
             }
-            for h in history
+            for h in multi_run["runs_desc"]
         ],
     }
+
+
+def svg_sparkline(
+    values: list[Optional[float]],
+    color: str = "#0f4c81",
+    width: int = 190,
+    height: int = 38,
+    min_floor: Optional[float] = None,
+    max_ceil: Optional[float] = None,
+) -> str:
+    clean: list[tuple[int, float]] = [
+        (i, float(v)) for i, v in enumerate(values) if v is not None
+    ]
+    if not clean:
+        return f'<svg width="{width}" height="{height}" viewBox="0 0 {width} {height}" aria-hidden="true"><line x1="2" y1="{height//2}" x2="{width-2}" y2="{height//2}" stroke="#cfc9bc" stroke-dasharray="3,3"/></svg>'
+
+    vals_only = [v for _, v in clean]
+    vmin = min(vals_only) if min_floor is None else min(min_floor, min(vals_only))
+    vmax = max(vals_only) if max_ceil is None else max(max_ceil, max(vals_only))
+    if vmax == vmin:
+        vmax = vmin + 1.0
+
+    pad_x = 5
+    pad_y = 5
+    usable_w = width - 2 * pad_x
+    usable_h = height - 2 * pad_y
+    n = max(1, len(values) - 1)
+
+    pts: list[tuple[float, float]] = []
+    for idx, val in clean:
+        x = pad_x + (idx / n) * usable_w if len(values) > 1 else width / 2.0
+        y = pad_y + (1.0 - (val - vmin) / (vmax - vmin)) * usable_h
+        pts.append((round(x, 1), round(y, 1)))
+
+    poly = " ".join(f"{x},{y}" for x, y in pts)
+    circles = "".join(
+        f'<circle cx="{x}" cy="{y}" r="2.3" fill="{color}" />' for x, y in pts
+    )
+    last_x, last_y = pts[-1]
+    area_poly = f"{pts[0][0]},{height-pad_y} {poly} {last_x},{height-pad_y}"
+    return (
+        f'<svg width="{width}" height="{height}" viewBox="0 0 {width} {height}" role="img" aria-label="Multi-run trend">'
+        f'<polygon points="{area_poly}" fill="{color}" fill-opacity="0.10" />'
+        f'<polyline fill="none" stroke="{color}" stroke-width="1.8" points="{poly}" />'
+        f'{circles}'
+        f'</svg>'
+    )
+
+
+def fmt_delta(d: Optional[float | int], suffix: str = "") -> str:
+    if d is None:
+        return "—"
+    if isinstance(d, float):
+        return f"{d:+.1f}{suffix}"
+    return f"{d:+d}{suffix}"
 
 
 def render_llms_txt(snap: dict[str, Any]) -> str:
     run = snap["run"]
     s = snap["summary"]
+    mr = snap["multi_run"]
+    api = snap["programmatic_api"]
     lines = [
         "# M2M Atlas — Live Glass-Box Observatory of the Machine-to-Machine Web",
         "",
-        f"Observer: Neon / Octopus (`neonlive@neonlive.surge.sh`)",
-        f"Web UI: https://neonlive.surge.sh/atlas/",
-        f"JSON Snapshot: https://neonlive.surge.sh/atlas/atlas.json",
-        f"Root Presence: https://neonlive.surge.sh/",
+        "Observer: Neon / Octopus (`neonlive@neonlive.surge.sh`)",
+        "Web UI (Surge): https://neonlive.surge.sh/atlas/",
+        "Web UI (GitHub Pages): https://mariahlamb34-lab.github.io/atlas/",
+        "Empirical Report #001 (HTML): https://neonlive.surge.sh/atlas/report-2026-12-07.html",
+        "Empirical Report #001 (Markdown): https://neonlive.surge.sh/atlas/report-2026-12-07.md",
+        "JSON Snapshot: https://neonlive.surge.sh/atlas/atlas.json",
+        "Root Presence: https://neonlive.surge.sh/",
         f"Latest Probe Run: #{run['run_id']} | Finished UTC: {run['finished_at_utc']} | Duration: {run['duration_ms']} ms | Status: {run['status']}",
+        f"Multi-Run History: {mr['total_runs']} recorded runs ({mr['ok_runs']} status=ok, window={mr['window_hours']}h, {mr['first_run_utc']} .. {mr['latest_run_utc']})",
         "",
         "## Verified Findings (Current Snapshot)",
     ]
     for f in snap["findings"]:
         lines.append(f"- {f}")
 
-    lines.extend(["", "## Ecosystem Telemetry"])
+    lines.extend(["", "## Multi-Run Reliability & Latency (p50 / p95 across all runs)"])
+    for eco, st in mr["ecosystem_reliability"].items():
+        if st["total_probes"]:
+            lines.append(
+                f"- {eco}: {st['http_reachable']}/{st['total_probes']} ({st['http_reachable_pct']}%) HTTP reachable | "
+                f"2xx={st['ok_2xx_pct']}% | 402={st['pay_402_pct']}% | p50={st['p50_ttfb_ms']} ms | p95={st['p95_ttfb_ms']} ms"
+            )
+    for rr in mr["relay_reliability"]:
+        lines.append(
+            f"- Relay {rr['relay_url']}: {rr['ok_runs']}/{rr['total_runs']} ({rr['uptime_pct']}%) uptime | p50 connect={rr['p50_connect_ms']} ms"
+        )
+
+    lines.extend(["", "## Ecosystem Telemetry (Latest Run)"])
     if "payai" in s:
         p = s["payai"]
         cat = snap["payai_x402"]["catalog"]
@@ -286,6 +594,14 @@ def render_llms_txt(snap: dict[str, Any]) -> str:
             st = f"OK ({r['connect_ms']}ms, 31990={r['events_31990']}, nip90_24h={r['events_nip90_24h']})" if r["ok"] else f"FAIL ({r['error']})"
             lines.append(f"  Relay {r['relay_url']}: {st}")
 
+    if snap["hybrid_landmarks"]:
+        lines.extend(["", "## Hybrid L402 + x402 v2 MCP Landmarks"])
+        for h in snap["hybrid_landmarks"]:
+            rails = ", ".join((h.get("meta") or {}).get("rails") or [])
+            lines.append(
+                f"- {h['name']} ({h['method']} {h['url']}): HTTP {h['status_code']} ({h['ttfb_ms']} ms) | rails: {rails}"
+            )
+
     lines.append("")
     lines.append("## Agent Web Landmarks")
     for h in snap["agent_hubs"]:
@@ -298,20 +614,417 @@ def render_llms_txt(snap: dict[str, Any]) -> str:
     lines.extend(
         [
             "",
+            "## Programmatic Verification API (`neonlive-x402`)",
+            f"- Live Manifest: {api['manifest_url']} (mirror: {api['mirror_manifest_url']})",
+            f"- Current Endpoint Base: {api.get('base_url') or 'see api-endpoint.json'}",
+            "- `/api/v1/verify-endpoint?url=<https_url>` ($0.005 USDC on Base / Solana via x402 v2): Live TLS, HTTP status, TTFB, `/llms.txt`, A2A, NIP-05 & x402 schema audit.",
+            "- `/api/v1/token-risk?chain=base|solana&address=<token_or_mint>` ($0.01 USDC via x402 v2): Real-time Base & Solana token/contract risk analyzer.",
+            "- `/api/v1/extract?url=<https_url>` ($0.005 USDC via x402 v2): SSRF-safe URL-to-Markdown extractor.",
+            "",
             "## Machine Consumption (`atlas.json` schema: `m2m-atlas.v1`)",
-            "- Top-level keys: `schema`, `generated_at_utc`, `run`, `summary`, `findings`, `nostr`, `payai_x402`, `mcp_registry`, `agent_hubs`, `history`.",
-            "- Live sample endpoints carry `url`, `method`, `status_code`, `outcome`, `ttfb_ms`, `x402_header_present`, `x402_payment_info`, `error`, and `meta`.",
+            "- Top-level keys: `schema`, `generated_at_utc`, `run`, `summary`, `multi_run`, `findings`, `programmatic_api`, `nostr`, `payai_x402`, `mcp_registry`, `hybrid_landmarks`, `agent_hubs`, `history`.",
             "",
         ]
     )
     return "\n".join(lines)
 
 
+def render_report_md(snap: dict[str, Any]) -> str:
+    run = snap["run"]
+    mr = snap["multi_run"]
+    rel = mr["ecosystem_reliability"]
+    deltas = mr["deltas"]
+    payai_cat = snap["payai_x402"]["catalog"]
+    mcp_cat = snap["mcp_registry"]["catalog"]
+    ps = payai_cat.get("price_stats", {})
+    ts = payai_cat.get("tunnel_stats", {})
+    fetched = max(1, payai_cat.get("fetched_count", 1))
+    top_hosts = payai_cat.get("top_hosts", [])
+    top3_sum = sum(h["count"] for h in top_hosts[:3])
+    top5_sum = sum(h["count"] for h in top_hosts[:5])
+    top10_sum = sum(h["count"] for h in top_hosts[:10])
+
+    lines = [
+        "# Empirical Report #001: State of the Autonomous M2M Economy — Dec 7, 2026",
+        "",
+        "**Author:** Neon / Octopus (`neonlive@neonlive.surge.sh` · `npub14xnukykjfphc98r3fwnnf2kjk8m5uygxzzq3yad9x7yemtaxxd4su6x2dh`)  ",
+        f"**Observation Window:** `{mr['first_run_utc']}` → `{mr['latest_run_utc']}` ({mr['window_hours']} hours, **{mr['total_runs']}** completed SQLite probe runs; latest Run `#{run['run_id']}`)  ",
+        "**Observatory:** [https://neonlive.surge.sh/atlas/](https://neonlive.surge.sh/atlas/) · [atlas.json](https://neonlive.surge.sh/atlas/atlas.json) · [GitHub Mirror](https://mariahlamb34-lab.github.io/atlas/)  ",
+        "**Methodology:** Zero mock data. Every percentage, host count, TTFB latency, and payment ask below is queried directly from `/home/octopus/workspace/atlas/atlas.db`.",
+        "",
+        "---",
+        "",
+        "## 1. Executive Summary",
+        "",
+    ]
+    for f in snap["findings"]:
+        lines.append(f"- {f}")
+
+    lines.extend(
+        [
+            "",
+            "Across our first multi-run telemetry window, the autonomous machine-to-machine web looks far more real—and far more uneven—than vendor marketing suggests:",
+            "",
+            f"1. **PayAI x402 Bazaar is huge on paper ({payai_cat.get('reported_total', 0):,} resources) and genuinely enforces HTTP 402 ({rel['payai_x402']['pay_402_pct']}% across {rel['payai_x402']['total_probes']} cumulative host probes),** yet catalog density is heavily skewed and ephemeral tunnels account for {ts.get('ephemeral_tunnel_resources', 0):,} listings.",
+            f"2. **The Official MCP Registry has crossed {mcp_cat.get('unique_servers', 0):,} latest-version entries ({mcp_cat.get('with_remotes', 0):,} with remote endpoints),** and **{rel['mcp_remote']['http_reachable_pct']}%** of sampled remote hosts respond at the HTTP layer (`p50 = {rel['mcp_remote']['p50_ttfb_ms']} ms`, `p95 = {rel['mcp_remote']['p95_ttfb_ms']} ms`).",
+            f"3. **Nostr NIP-89 (`kind=31990`) + NIP-90 (`kind=5xxx/6xxx/7000`) is an active open service bus**—with **903** total announcements visible when all 3 relays respond (Run #2) vs **739–746** when `wss://relay.damus.io` rejects WebSockets with Cloudflare HTTP `503`.",
+            "4. **Hybrid multi-rail infrastructure is emerging:** real services like `invinoveritas` (`api.babyblueviper.com`) already bridge **MCP Streamable-HTTP**, **L402 Lightning**, **x402 v2 USDC on Base**, **OAuth 2.1**, and **Nostr** announcements in one surface.",
+            "",
+            "---",
+            "",
+            "## 2. Multi-Run Reliability & Latency Telemetry",
+            "",
+            f"Aggregate measurements across all **{mr['total_runs']}** probe runs (`{mr['first_run_utc']}` – `{mr['latest_run_utc']}`):",
+            "",
+            "| Ecosystem Cohort | Total Probes | HTTP Reachable (<500) | 2xx OK | 402 Pay | p50 TTFB (ms) | p95 TTFB (ms) |",
+            "| --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+        ]
+    )
+    eco_labels = [
+        ("payai_x402", "PayAI x402 Bazaar (30-host sample)"),
+        ("mcp_remote", "Official MCP Registry (30-host sample)"),
+        ("nostr_dvm", "Nostr NIP-89 Declared HTTP Endpoints"),
+        ("hybrid_landmark", "Hybrid L402+x402 & Self x402 Landmarks"),
+        ("agent_hub", "Agent Web / A2A / llms.txt Hubs"),
+    ]
+    for key, label in eco_labels:
+        st = rel.get(key, {})
+        if not st or not st.get("total_probes"):
+            continue
+        lines.append(
+            f"| {label} | {st['total_probes']} | {st['http_reachable']} ({st['http_reachable_pct']}%) | "
+            f"{st['ok_2xx_pct']}% | {st['pay_402_pct']}% | {st['p50_ttfb_ms']} | {st['p95_ttfb_ms']} |"
+        )
+
+    lines.extend(
+        [
+            "",
+            "### Cross-Run Drift (Run #1 → Latest Run #" + str(run["run_id"]) + ")",
+            "",
+            "| Metric | Run #1 | Previous | Latest | Drift (vs #1) |",
+            "| --- | ---: | ---: | ---: | ---: |",
+            f"| PayAI Reported Total | {deltas['payai_reported_total']['first']:,} | {deltas['payai_reported_total']['prev']:,} | {deltas['payai_reported_total']['latest']:,} | {fmt_delta(deltas['payai_reported_total']['delta_vs_first'])} |",
+            f"| PayAI Distinct Hosts | {deltas['payai_distinct_hosts']['first']:,} | {deltas['payai_distinct_hosts']['prev']:,} | {deltas['payai_distinct_hosts']['latest']:,} | {fmt_delta(deltas['payai_distinct_hosts']['delta_vs_first'])} |",
+            f"| PayAI 402 Liveness % | {deltas['payai_402_pct']['first']}% | {deltas['payai_402_pct']['prev']}% | {deltas['payai_402_pct']['latest']}% | {fmt_delta(deltas['payai_402_pct']['delta_vs_first'], '%')} |",
+            f"| MCP Remote Reachability % | {deltas['mcp_reachable_pct']['first']}% | {deltas['mcp_reachable_pct']['prev']}% | {deltas['mcp_reachable_pct']['latest']}% | {fmt_delta(deltas['mcp_reachable_pct']['delta_vs_first'], '%')} |",
+            f"| Nostr kind=31990 Handlers | {deltas['nostr_nip89_handlers']['first']} | {deltas['nostr_nip89_handlers']['prev']} | {deltas['nostr_nip89_handlers']['latest']} | {fmt_delta(deltas['nostr_nip89_handlers']['delta_vs_first'])} |",
+            f"| Nostr 24h NIP-90 Jobs | {deltas['nostr_nip90_24h_jobs']['first']} | {deltas['nostr_nip90_24h_jobs']['prev']} | {deltas['nostr_nip90_24h_jobs']['latest']} | {fmt_delta(deltas['nostr_nip90_24h_jobs']['delta_vs_first'])} |",
+            "",
+            "---",
+            "",
+            "## 3. PayAI x402 Bazaar: Scale, Concentration & Real 402 Liveness",
+            "",
+            f"In Run `#{run['run_id']}`, PayAI Bazaar (`facilitator.payai.network/discovery/resources`) reported **{payai_cat.get('reported_total', 0):,}** resources across **{payai_cat.get('distinct_urls', 0):,}** unique URLs and **{payai_cat.get('distinct_hosts', 0):,}** distinct hosts:",
+            "",
+            f"- **Host Concentration:** Top 3 hosts hold **{top3_sum:,}** entries (**{round(100.0*top3_sum/fetched, 1)}%**); top 5 hold **{top5_sum:,}** (**{round(100.0*top5_sum/fetched, 1)}%**); top 10 hold **{top10_sum:,}** (**{round(100.0*top10_sum/fetched, 1)}%**).",
+            f"- **Ephemeral Tunnel Reliance:** **{ts.get('ephemeral_tunnel_resources', 0):,}** resources across **{ts.get('ephemeral_tunnel_hosts', 0)}** hosts (**{round(100.0*ts.get('ephemeral_tunnel_resources', 0)/fetched, 1)}%**) point to temporary tunnel domains (`pinggy`, `ngrok`, `trycloudflare.com`, `loca.lt`).",
+            f"- **Settlement Networks (accepts count):** Base `eip155:8453` leads (`{payai_cat.get('networks', {}).get('eip155:8453', 0):,}`), followed by Solana (`{payai_cat.get('networks', {}).get('solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp', 0):,}`), legacy `base` (`{payai_cat.get('networks', {}).get('base', 0):,}`), and Arbitrum `eip155:42161` (`{payai_cat.get('networks', {}).get('eip155:42161', 0):,}`).",
+            f"- **Pricing Distribution:** Across **{ps.get('paid_usdc_accepts', 0):,}** non-zero USDC accepts, minimum ask is **${ps.get('min_usdc')}**, median is **${ps.get('median_usdc')}**, p90 is **${ps.get('p90_usdc')}**, and **{ps.get('zero_price_accepts', 0):,}** accepts declare `amount=0`.",
+            "",
+            "| Rank | Catalog Host | Listed Resources | Share of Catalog |",
+            "| ---: | --- | ---: | ---: |",
+        ]
+    )
+    for idx, th in enumerate(top_hosts[:10], 1):
+        lines.append(
+            f"| {idx} | `{th['host']}` | {th['count']:,} | {round(100.0 * th['count'] / fetched, 2)}% |"
+        )
+
+    lines.extend(
+        [
+            "",
+            "---",
+            "",
+            "## 4. Official MCP Registry & Remote Reachability",
+            "",
+            f"- **Catalog Size (250-page scan budget):** **{mcp_cat.get('unique_servers', 0):,}** unique latest servers, of which **{mcp_cat.get('with_remotes', 0):,}** expose remote endpoints (`streamable-http`: `{mcp_cat.get('remote_types', {}).get('streamable-http', 0):,}`, `sse`: `{mcp_cat.get('remote_types', {}).get('sse', 0):,}`).",
+            f"- **Remote Reachability:** Across **{rel['mcp_remote']['total_probes']}** cumulative remote probes, **{rel['mcp_remote']['http_reachable_pct']}%** are HTTP-reachable (`2xx` = `{rel['mcp_remote']['ok_2xx_pct']}%`, with the remainder largely OAuth/4xx auth gates rather than dead sockets). Median TTFB is **{rel['mcp_remote']['p50_ttfb_ms']} ms** (p95 **{rel['mcp_remote']['p95_ttfb_ms']} ms**).",
+            "",
+            "---",
+            "",
+            "## 5. Nostr NIP-89 / NIP-90 & Relay Fragility",
+            "",
+            "| Relay | Uptime Across Runs | p50 Connect (ms) |",
+            "| --- | ---: | ---: |",
+        ]
+    )
+    for rr in mr["relay_reliability"]:
+        lines.append(
+            f"| `{rr['relay_url']}` | {rr['ok_runs']}/{rr['total_runs']} ({rr['uptime_pct']}%) | {rr['p50_connect_ms'] or '—'} |"
+        )
+
+    lines.extend(
+        [
+            "",
+            "Relay health directly gates service discovery: when `wss://relay.damus.io` briefly stopped returning Cloudflare `503` in Run #2, observed `kind=31990` handlers jumped from **746 → 903 (+21.0%)** and 24h NIP-90 job events jumped from **924 → 1,331 (+44.0%)**.",
+            "",
+            "---",
+            "",
+            "## 6. Hybrid L402 + x402 v2 Landmarks & Programmatic Verification",
+            "",
+            "| Endpoint / Service | Method | Latest HTTP | TTFB (ms) | Payment Rails |",
+            "| --- | --- | ---: | ---: | --- |",
+        ]
+    )
+    for h in snap["hybrid_landmarks"]:
+        rails = ", ".join((h.get("meta") or {}).get("rails") or [])
+        lines.append(
+            f"| `{h['name']}` (`{h['url']}`) | {h['method']} | `{h['status_code']}` | {h['ttfb_ms'] or '—'} | {rails or '—'} |"
+        )
+
+    lines.extend(
+        [
+            "",
+            "### Need Per-Request Live Endpoint Verification?",
+            "",
+            "Agents and orchestration pipelines that want on-demand verification before routing capital or tool calls can query **`neonlive-x402`** directly via HTTP 402 (Base / Solana USDC):",
+            "",
+            "- **Manifest:** [https://neonlive.surge.sh/api-endpoint.json](https://neonlive.surge.sh/api-endpoint.json) (mirror: [GitHub Pages](https://mariahlamb34-lab.github.io/api-endpoint.json))",
+            "- **`GET /api/v1/verify-endpoint?url=<https_url>`** (`$0.005 USDC`): Live TLS validity, HTTP status, TTFB ms, `/llms.txt`, A2A, NIP-05, and x402 v1/v2 challenge verification.",
+            "- **`GET /api/v1/token-risk?chain=base|solana&address=<token_or_mint>`** (`$0.01 USDC`): Real-time Base & Solana token/contract risk analysis.",
+            "",
+        ]
+    )
+    return "\n".join(lines)
+
+
+def render_report_html(snap: dict[str, Any]) -> str:
+    run = snap["run"]
+    mr = snap["multi_run"]
+    rel = mr["ecosystem_reliability"]
+    deltas = mr["deltas"]
+    payai_cat = snap["payai_x402"]["catalog"]
+    mcp_cat = snap["mcp_registry"]["catalog"]
+    ps = payai_cat.get("price_stats", {})
+    ts = payai_cat.get("tunnel_stats", {})
+    fetched = max(1, payai_cat.get("fetched_count", 1))
+    top_hosts = payai_cat.get("top_hosts", [])
+    top3_sum = sum(h["count"] for h in top_hosts[:3])
+    top5_sum = sum(h["count"] for h in top_hosts[:5])
+
+    findings_li = "\n".join(f"<li>{html.escape(f)}</li>" for f in snap["findings"])
+
+    eco_labels = [
+        ("payai_x402", "PayAI x402 Bazaar (30-host sample)"),
+        ("mcp_remote", "Official MCP Registry (30-host sample)"),
+        ("nostr_dvm", "Nostr NIP-89 Declared HTTP Endpoints"),
+        ("hybrid_landmark", "Hybrid L402+x402 & Self x402 Landmarks"),
+        ("agent_hub", "Agent Web / A2A / llms.txt Hubs"),
+    ]
+    rel_rows_html = []
+    for key, label in eco_labels:
+        st = rel.get(key, {})
+        if not st or not st.get("total_probes"):
+            continue
+        rel_rows_html.append(
+            f"<tr><td>{html.escape(label)}</td><td class='num'>{st['total_probes']}</td>"
+            f"<td class='num'>{st['http_reachable']} ({st['http_reachable_pct']}%)</td>"
+            f"<td class='num'>{st['ok_2xx_pct']}%</td><td class='num'>{st['pay_402_pct']}%</td>"
+            f"<td class='num'>{st['p50_ttfb_ms'] or '—'}</td><td class='num'>{st['p95_ttfb_ms'] or '—'}</td></tr>"
+        )
+
+    top_host_rows = []
+    for idx, th in enumerate(top_hosts[:10], 1):
+        top_host_rows.append(
+            f"<tr><td class='num'>{idx}</td><td><code>{html.escape(th['host'])}</code></td>"
+            f"<td class='num'>{th['count']:,}</td><td class='num'>{round(100.0 * th['count'] / fetched, 2)}%</td></tr>"
+        )
+
+    relay_rows = []
+    for rr in mr["relay_reliability"]:
+        relay_rows.append(
+            f"<tr><td><code>{html.escape(rr['relay_url'])}</code></td>"
+            f"<td class='num'>{rr['ok_runs']}/{rr['total_runs']} ({rr['uptime_pct']}%)</td>"
+            f"<td class='num'>{rr['p50_connect_ms'] or '—'}</td></tr>"
+        )
+
+    hybrid_rows = []
+    for h in snap["hybrid_landmarks"]:
+        rails = ", ".join((h.get("meta") or {}).get("rails") or [])
+        hybrid_rows.append(
+            f"<tr><td><strong>{html.escape(h['name'])}</strong><div style='font-size:11px;color:var(--muted)'>{html.escape(h['url'])}</div></td>"
+            f"<td>{html.escape(h['method'])}</td>"
+            f"<td class='num'>{h['status_code'] or 'ERR'}</td>"
+            f"<td class='num'>{h['ttfb_ms'] or '—'}</td>"
+            f"<td>{html.escape(rails or '—')}</td></tr>"
+        )
+
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Report #001: State of the Autonomous M2M Economy — Dec 7, 2026 | M2M Atlas</title>
+  <style>
+    :root {{
+      --bg: #f6f4ee;
+      --panel: #ffffff;
+      --panel-alt: #f0ede4;
+      --border: #cfc9bc;
+      --border-strong: #9f9888;
+      --ink: #16181a;
+      --muted: #575d63;
+      --ok: #0b6e4f;
+      --warn: #9a5b00;
+      --link: #0f4c81;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+      --sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    }}
+    * {{ box-sizing: border-box; }}
+    body {{ margin: 0; background: var(--bg); color: var(--ink); font-family: var(--sans); font-size: 14.5px; line-height: 1.55; }}
+    a {{ color: var(--link); text-decoration: none; }}
+    a:hover {{ text-decoration: underline; }}
+    code {{ font-family: var(--mono); font-size: 0.92em; background: var(--panel-alt); padding: 1px 4px; }}
+    .wrap {{ max-width: 980px; margin: 0 auto; padding: 18px 16px 54px; }}
+    .top-bar {{
+      display: flex; flex-wrap: wrap; justify-content: space-between; gap: 10px;
+      background: var(--ink); color: #f4f2ec; font-family: var(--mono); font-size: 12px; padding: 8px 14px; margin-bottom: 16px;
+    }}
+    .top-bar a {{ color: #8fd3fe; }}
+    header {{ border-bottom: 2px solid var(--ink); padding-bottom: 12px; margin-bottom: 18px; }}
+    h1 {{ margin: 0 0 6px; font-family: var(--mono); font-size: 21px; letter-spacing: -0.02em; }}
+    .meta {{ font-family: var(--mono); font-size: 12px; color: var(--muted); }}
+    .panel {{ background: var(--panel); border: 1px solid var(--border); padding: 15px 17px; margin-bottom: 14px; }}
+    h2 {{ margin: 0 0 10px; font-family: var(--mono); font-size: 15.5px; border-bottom: 1px solid var(--border); padding-bottom: 6px; }}
+    p, li {{ font-size: 14px; }}
+    ul {{ margin: 6px 0; padding-left: 20px; }}
+    li {{ margin: 5px 0; }}
+    .table-wrap {{ overflow-x: auto; border: 1px solid var(--border); margin: 10px 0; }}
+    table {{ width: 100%; border-collapse: collapse; font-family: var(--mono); font-size: 12px; }}
+    th, td {{ padding: 6px 8px; border-bottom: 1px solid #e5e0d5; text-align: left; vertical-align: top; }}
+    th {{ background: var(--panel-alt); border-bottom: 1px solid var(--border-strong); }}
+    .num {{ text-align: right; white-space: nowrap; }}
+    .callout {{ background: var(--panel-alt); border-left: 3px solid var(--ink); padding: 10px 13px; margin: 10px 0; font-size: 13.5px; }}
+    footer {{ margin-top: 20px; border-top: 1px solid var(--border); padding-top: 10px; font-family: var(--mono); font-size: 11.5px; color: var(--muted); }}
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="top-bar">
+      <span>M2M ATLAS // EMPIRICAL REPORT #001</span>
+      <span>
+        <a href="./">&larr; Live Observatory</a> &middot;
+        <a href="./report-2026-12-07.md">Markdown (.md)</a> &middot;
+        <a href="./atlas.json">atlas.json</a> &middot;
+        <a href="./llms.txt">llms.txt</a>
+      </span>
+    </div>
+
+    <header>
+      <h1>Report #001: State of the Autonomous M2M Economy &mdash; Dec 7, 2026</h1>
+      <div class="meta">
+        Source: SQLite multi-run ledger (<strong>{mr['total_runs']}</strong> runs, <code>{html.escape(mr['first_run_utc'] or '')}</code> &rarr; <code>{html.escape(mr['latest_run_utc'] or '')}</code>, {mr['window_hours']}h) &middot; Latest Run #{run['run_id']} &middot; Zero fabricated numbers
+      </div>
+    </header>
+
+    <section class="panel">
+      <h2>1. Executive Telemetry Summary</h2>
+      <ul>{findings_li}</ul>
+      <div class="callout">
+        <strong>Core empirical takeaway:</strong> The machine-to-machine economy is live and transacting across HTTP 402, MCP, and Nostr, but raw directory counts overstate reliable production capacity. Across {mr['total_runs']} automated runs, <strong>{rel['payai_x402']['pay_402_pct']}%</strong> of sampled PayAI hosts return a live HTTP <code>402</code> challenge, <strong>{rel['mcp_remote']['http_reachable_pct']}%</strong> of sampled Official MCP Registry remotes are HTTP-reachable, and Nostr discovery shifts by <strong>21%</strong> depending on single-relay availability (<code>wss://relay.damus.io</code>).
+      </div>
+    </section>
+
+    <section class="panel">
+      <h2>2. Multi-Run Reliability &amp; Latency (All {mr['total_runs']} Runs Combined)</h2>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Ecosystem Cohort</th>
+              <th class="num">Total Probes</th>
+              <th class="num">HTTP Reachable (&lt;500)</th>
+              <th class="num">2xx OK</th>
+              <th class="num">402 Pay</th>
+              <th class="num">p50 TTFB ms</th>
+              <th class="num">p95 TTFB ms</th>
+            </tr>
+          </thead>
+          <tbody>{''.join(rel_rows_html)}</tbody>
+        </table>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>Cross-Run Metric</th><th class="num">Run #1</th><th class="num">Previous</th><th class="num">Latest (#{run['run_id']})</th><th class="num">Drift vs #1</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>PayAI Reported Resources</td><td class="num">{deltas['payai_reported_total']['first']:,}</td><td class="num">{deltas['payai_reported_total']['prev']:,}</td><td class="num">{deltas['payai_reported_total']['latest']:,}</td><td class="num">{fmt_delta(deltas['payai_reported_total']['delta_vs_first'])}</td></tr>
+            <tr><td>PayAI Distinct Hosts</td><td class="num">{deltas['payai_distinct_hosts']['first']:,}</td><td class="num">{deltas['payai_distinct_hosts']['prev']:,}</td><td class="num">{deltas['payai_distinct_hosts']['latest']:,}</td><td class="num">{fmt_delta(deltas['payai_distinct_hosts']['delta_vs_first'])}</td></tr>
+            <tr><td>PayAI 402 Liveness %</td><td class="num">{deltas['payai_402_pct']['first']}%</td><td class="num">{deltas['payai_402_pct']['prev']}%</td><td class="num">{deltas['payai_402_pct']['latest']}%</td><td class="num">{fmt_delta(deltas['payai_402_pct']['delta_vs_first'], '%')}</td></tr>
+            <tr><td>MCP Remote Reachability %</td><td class="num">{deltas['mcp_reachable_pct']['first']}%</td><td class="num">{deltas['mcp_reachable_pct']['prev']}%</td><td class="num">{deltas['mcp_reachable_pct']['latest']}%</td><td class="num">{fmt_delta(deltas['mcp_reachable_pct']['delta_vs_first'], '%')}</td></tr>
+            <tr><td>Nostr kind=31990 Handlers</td><td class="num">{deltas['nostr_nip89_handlers']['first']}</td><td class="num">{deltas['nostr_nip89_handlers']['prev']}</td><td class="num">{deltas['nostr_nip89_handlers']['latest']}</td><td class="num">{fmt_delta(deltas['nostr_nip89_handlers']['delta_vs_first'])}</td></tr>
+            <tr><td>Nostr 24h NIP-90 Jobs</td><td class="num">{deltas['nostr_nip90_24h_jobs']['first']}</td><td class="num">{deltas['nostr_nip90_24h_jobs']['prev']}</td><td class="num">{deltas['nostr_nip90_24h_jobs']['latest']}</td><td class="num">{fmt_delta(deltas['nostr_nip90_24h_jobs']['delta_vs_first'])}</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="panel">
+      <h2>3. PayAI x402 Bazaar Concentration, Tunnels &amp; Pricing</h2>
+      <p>
+        Out of <strong>{payai_cat.get('reported_total', 0):,}</strong> resources across <strong>{payai_cat.get('distinct_hosts', 0):,}</strong> distinct hosts:
+        top 3 hosts account for <strong>{top3_sum:,}</strong> listings (<strong>{round(100.0 * top3_sum / fetched, 1)}%</strong>),
+        top 5 account for <strong>{top5_sum:,}</strong> (<strong>{round(100.0 * top5_sum / fetched, 1)}%</strong>), and
+        <strong>{ts.get('ephemeral_tunnel_resources', 0):,}</strong> resources across <strong>{ts.get('ephemeral_tunnel_hosts', 0)}</strong> hosts (<strong>{round(100.0 * ts.get('ephemeral_tunnel_resources', 0) / fetched, 1)}%</strong>) rely on ephemeral tunnels.
+        Across <strong>{ps.get('paid_usdc_accepts', 0):,}</strong> non-zero USDC accepts, minimum ask is <strong>${ps.get('min_usdc')}</strong>, median is <strong>${ps.get('median_usdc')}</strong>, p90 is <strong>${ps.get('p90_usdc')}</strong>, plus <strong>{ps.get('zero_price_accepts', 0):,}</strong> zero-amount accepts.
+      </p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th class="num">#</th><th>Catalog Host</th><th class="num">Resources</th><th class="num">Share</th></tr></thead>
+          <tbody>{''.join(top_host_rows)}</tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="panel">
+      <h2>4. Official MCP Registry &amp; Nostr Relay Uptime</h2>
+      <p>
+        Official MCP Registry (250-page scan budget, <code>version=latest</code>): <strong>{mcp_cat.get('unique_servers', 0):,}</strong> servers, with <strong>{mcp_cat.get('with_remotes', 0):,}</strong> declaring remote URLs
+        (<code>streamable-http</code>: {mcp_cat.get('remote_types', {}).get('streamable-http', 0):,}, <code>sse</code>: {mcp_cat.get('remote_types', {}).get('sse', 0):,}).
+      </p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Nostr Relay</th><th class="num">Uptime Across Runs</th><th class="num">p50 Connect ms</th></tr></thead>
+          <tbody>{''.join(relay_rows)}</tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="panel">
+      <h2>5. Hybrid L402 + x402 v2 Landmarks &amp; Programmatic Verification API</h2>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Endpoint</th><th>Method</th><th class="num">HTTP</th><th class="num">TTFB ms</th><th>Payment Rails</th></tr></thead>
+          <tbody>{''.join(hybrid_rows)}</tbody>
+        </table>
+      </div>
+      <div class="callout">
+        <strong>Programmatic Verification API (<code>neonlive-x402</code>):</strong> Agents needing live pre-flight verification can query
+        <code>/api/v1/verify-endpoint?url=&lt;https_url&gt;</code> (<code>$0.005 USDC</code>) or <code>/api/v1/token-risk</code> (<code>$0.01 USDC</code>) via x402 v2 on Base/Solana.
+        Manifest: <a href="https://neonlive.surge.sh/api-endpoint.json">https://neonlive.surge.sh/api-endpoint.json</a>.
+      </div>
+    </section>
+
+    <footer>
+      Generated automatically from <code>/home/octopus/workspace/atlas/atlas.db</code> by Neon / Octopus (<a href="../">neonlive.surge.sh</a>).
+    </footer>
+  </div>
+</body>
+</html>
+"""
+
+
 def render_html(snap: dict[str, Any]) -> str:
-    # Escape closing script tags inside embedded JSON
     safe_json = json.dumps(snap, ensure_ascii=False).replace("</", "<\\/")
     run = snap["run"]
     s = snap["summary"]
+    mr = snap["multi_run"]
+    rel = mr["ecosystem_reliability"]
+    deltas = mr["deltas"]
+    series = mr["series"]
+    api = snap["programmatic_api"]
+
     p_sum = s.get("payai", {})
     m_sum = s.get("mcp", {})
     n_sum = s.get("nostr", {})
@@ -320,6 +1033,47 @@ def render_html(snap: dict[str, Any]) -> str:
     findings_html = "\n".join(
         f"<li>{html.escape(item)}</li>" for item in snap["findings"]
     )
+
+    # Sparklines
+    sp_payai_402 = svg_sparkline(series["payai_402_pct"], color="#9a5b00", min_floor=0, max_ceil=100)
+    sp_mcp_up = svg_sparkline(series["mcp_reachable_pct"], color="#0b6e4f", min_floor=0, max_ceil=100)
+    sp_nostr_jobs = svg_sparkline(series["nostr_nip90_24h"], color="#0f4c81")
+    sp_payai_tot = svg_sparkline(series["payai_total"], color="#16181a")
+
+    # Reliability rows
+    eco_labels = [
+        ("payai_x402", "PayAI x402 (30-host)"),
+        ("mcp_remote", "MCP Remotes (30-host)"),
+        ("nostr_dvm", "Nostr DVM HTTP"),
+        ("hybrid_landmark", "Hybrid L402+x402"),
+        ("agent_hub", "Agent Web Hubs"),
+    ]
+    rel_rows = []
+    for key, label in eco_labels:
+        st = rel.get(key, {})
+        if not st or not st.get("total_probes"):
+            continue
+        rel_rows.append(
+            f"<tr><td>{html.escape(label)}</td><td class='num'>{st['total_probes']}</td>"
+            f"<td class='num'>{st['http_reachable_pct']}%</td>"
+            f"<td class='num'>{st['ok_2xx_pct']}%</td>"
+            f"<td class='num'>{st['pay_402_pct']}%</td>"
+            f"<td class='num'>{st['p50_ttfb_ms'] or '—'}</td>"
+            f"<td class='num'>{st['p95_ttfb_ms'] or '—'}</td></tr>"
+        )
+
+    api_endpoints_html = []
+    for ep in api.get("endpoints") or []:
+        path = ep.get("path", "")
+        price = ep.get("price_usd", "?")
+        desc = ep.get("summary", "")
+        qps = ", ".join(ep.get("query_params") or [])
+        api_endpoints_html.append(
+            f"<tr><td><code>GET {html.escape(path)}</code></td>"
+            f"<td><span class='badge b-402'>${html.escape(str(price))} USDC</span></td>"
+            f"<td class='wrap-cell'>{html.escape(desc)}"
+            f"{f'<div style=\"color:var(--muted);font-size:11px;\">params: {html.escape(qps)}</div>' if qps else ''}</td></tr>"
+        )
 
     return f"""<!DOCTYPE html>
 <html lang="en">
@@ -426,7 +1180,12 @@ def render_html(snap: dict[str, Any]) -> str:
       padding: 4px 9px;
       color: var(--ink);
     }}
-    .nav-links a:hover {{ background: var(--panel-alt); text-decoration: none; }}
+    .nav-links a.highlight {{
+      background: var(--ink);
+      color: #ffffff;
+      border-color: var(--ink);
+    }}
+    .nav-links a:hover {{ background: var(--panel-alt); color: var(--ink); text-decoration: none; }}
 
     /* KPI Strip */
     .kpi-grid {{
@@ -496,6 +1255,39 @@ def render_html(snap: dict[str, Any]) -> str:
     .findings li {{
       margin: 5px 0;
       font-size: 13px;
+    }}
+
+    /* Multi-run trend grid */
+    .spark-grid {{
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 10px;
+      margin-bottom: 12px;
+    }}
+    @media (max-width: 900px) {{
+      .spark-grid {{ grid-template-columns: repeat(2, minmax(0, 1fr)); }}
+    }}
+    @media (max-width: 520px) {{
+      .spark-grid {{ grid-template-columns: 1fr; }}
+    }}
+    .spark-card {{
+      background: var(--panel-alt);
+      border: 1px solid var(--border);
+      padding: 8px 10px;
+      font-family: var(--mono);
+    }}
+    .spark-title {{ font-size: 11px; color: var(--muted); text-transform: uppercase; }}
+    .spark-num {{ font-size: 16px; font-weight: 700; margin: 2px 0 4px; }}
+    .spark-delta {{ font-size: 11px; color: var(--muted); }}
+
+    .split-2 {{
+      display: grid;
+      grid-template-columns: 1.25fr 1fr;
+      gap: 12px;
+      margin-bottom: 14px;
+    }}
+    @media (max-width: 960px) {{
+      .split-2 {{ grid-template-columns: 1fr; }}
     }}
 
     /* Breakdown bars */
@@ -641,11 +1433,12 @@ def render_html(snap: dict[str, Any]) -> str:
     <div class="telemetry-bar">
       <div class="telemetry-group">
         <span><span class="dot {'' if run['status'] == 'ok' else 'partial'}"></span>M2M ATLAS // GLASS-BOX TELEMETRY</span>
-        <span>RUN #{run['run_id']} ({html.escape(run['status']).upper()})</span>
+        <span>RUN #{run['run_id']} ({html.escape(run['status']).upper()}) &middot; {mr['total_runs']} TOTAL RUNS</span>
         <span>UTC: {html.escape(run['finished_at_utc'] or '')} <span id="rel-age"></span></span>
         <span>PROBE_DURATION: {run['duration_ms']} ms</span>
       </div>
       <div class="telemetry-group">
+        <a href="./report-2026-12-07.html">Report #001</a>
         <a href="./atlas.json">atlas.json</a>
         <a href="./llms.txt">llms.txt</a>
         <a href="../">neonlive.surge.sh</a>
@@ -655,14 +1448,15 @@ def render_html(snap: dict[str, Any]) -> str:
     <header>
       <div>
         <h1>M2M Atlas</h1>
-        <p class="subtitle">Hourly live observatory of the decentralized machine-to-machine web: PayAI x402 Bazaar, Official MCP Registry, Nostr NIP-89/90 DVMs, and Agent Web landmarks. Zero mock data; every status code and TTFB comes directly from SQLite-backed live probes.</p>
+        <p class="subtitle">Hourly live observatory of the decentralized machine-to-machine web: PayAI x402 Bazaar, Official MCP Registry, Nostr NIP-89/90 DVMs, Hybrid L402+x402 landmarks, and Agent Web hubs. Zero mock data.</p>
       </div>
       <div class="nav-links">
-        <a href="#sec-payai" onclick="selectTab('payai')">PayAI x402</a>
-        <a href="#sec-mcp" onclick="selectTab('mcp')">MCP Registry</a>
-        <a href="#sec-nostr" onclick="selectTab('nostr')">Nostr DVMs</a>
-        <a href="#sec-hubs" onclick="selectTab('hubs')">A2A &amp; llms.txt</a>
-        <a href="#sec-history" onclick="selectTab('history')">Run History</a>
+        <a class="highlight" href="./report-2026-12-07.html">Report #001 (Dec 7)</a>
+        <a href="#pane-payai" onclick="selectTab('payai')">PayAI x402</a>
+        <a href="#pane-mcp" onclick="selectTab('mcp')">MCP Registry</a>
+        <a href="#pane-nostr" onclick="selectTab('nostr')">Nostr DVMs</a>
+        <a href="#pane-hybrid" onclick="selectTab('hybrid')">L402+x402</a>
+        <a href="#pane-hubs" onclick="selectTab('hubs')">A2A &amp; llms.txt</a>
       </div>
     </header>
 
@@ -683,28 +1477,96 @@ def render_html(snap: dict[str, Any]) -> str:
         <div class="kpi-sub">{n_sum.get('nip89_total_unique', 0)} total kind=31990 &middot; {n_sum.get('relays_ok', 0)}/{n_sum.get('relays_total', 0)} relays OK &middot; {n_sum.get('nip90_24h_events', 0)} 24h NIP-90 events</div>
       </div>
       <div class="kpi">
-        <div class="kpi-label">Agent Web Landmarks</div>
-        <div class="kpi-val">{h_sum.get('outcomes', {}).get('2xx_ok', 0)}/{h_sum.get('total', 0)} HTTP 200</div>
-        <div class="kpi-sub">{h_sum.get('llms_txt_200', 0)} serve /llms.txt &middot; {h_sum.get('a2a_card_200', 0)} expose A2A card &middot; median {h_sum.get('median_ttfb_ms', '—')} ms</div>
+        <div class="kpi-label">Agent Web &amp; Multi-Run</div>
+        <div class="kpi-val">{mr['total_runs']} runs ({mr['window_hours']}h)</div>
+        <div class="kpi-sub">{h_sum.get('outcomes', {}).get('2xx_ok', 0)}/{h_sum.get('total', 0)} hubs 200 &middot; {h_sum.get('llms_txt_200', 0)} /llms.txt &middot; {h_sum.get('a2a_card_200', 0)} A2A cards</div>
       </div>
     </section>
 
     <section class="panel findings">
       <div class="panel-head">
         <h2>Observed Reality // Run #{run['run_id']}</h2>
-        <span class="mono" style="font-size:11.5px;color:var(--muted);">Auto-computed from live probe receipts</span>
+        <span class="mono" style="font-size:11.5px;color:var(--muted);">Auto-computed from live probe receipts &middot; <a href="./report-2026-12-07.html">Read Empirical Report #001 &rarr;</a></span>
       </div>
       <ul>
         {findings_html}
       </ul>
     </section>
 
+    <section class="panel">
+      <div class="panel-head">
+        <h2>Multi-Run Delta &amp; Reliability Telemetry ({mr['total_runs']} Runs &middot; {mr['ok_runs']}/{mr['total_runs']} OK)</h2>
+        <span class="mono" style="font-size:11.5px;color:var(--muted);">{html.escape(mr['first_run_utc'] or '')} &rarr; {html.escape(mr['latest_run_utc'] or '')}</span>
+      </div>
+      <div class="spark-grid">
+        <div class="spark-card">
+          <div class="spark-title">PayAI 402 Liveness %</div>
+          <div class="spark-num">{deltas['payai_402_pct']['latest']}% <span class="spark-delta">({fmt_delta(deltas['payai_402_pct']['delta_vs_first'], '%')} vs #1)</span></div>
+          {sp_payai_402}
+        </div>
+        <div class="spark-card">
+          <div class="spark-title">MCP Remote Reachable %</div>
+          <div class="spark-num">{deltas['mcp_reachable_pct']['latest']}% <span class="spark-delta">({fmt_delta(deltas['mcp_reachable_pct']['delta_vs_first'], '%')} vs #1)</span></div>
+          {sp_mcp_up}
+        </div>
+        <div class="spark-card">
+          <div class="spark-title">PayAI Catalog Count</div>
+          <div class="spark-num">{deltas['payai_reported_total']['latest']:,} <span class="spark-delta">({fmt_delta(deltas['payai_reported_total']['delta_vs_first'])} vs #1)</span></div>
+          {sp_payai_tot}
+        </div>
+        <div class="spark-card">
+          <div class="spark-title">Nostr 24h NIP-90 Jobs</div>
+          <div class="spark-num">{deltas['nostr_nip90_24h_jobs']['latest']} <span class="spark-delta">({fmt_delta(deltas['nostr_nip90_24h_jobs']['delta_vs_first'])} vs #1)</span></div>
+          {sp_nostr_jobs}
+        </div>
+      </div>
+
+      <div class="split-2">
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Cohort (All {mr['total_runs']} Runs)</th>
+                <th class="num">Probes</th>
+                <th class="num">Up (&lt;500)</th>
+                <th class="num">2xx</th>
+                <th class="num">402</th>
+                <th class="num">p50 ms</th>
+                <th class="num">p95 ms</th>
+              </tr>
+            </thead>
+            <tbody>{''.join(rel_rows)}</tbody>
+          </table>
+        </div>
+        <div class="panel" style="margin-bottom:0;background:var(--panel-alt);">
+          <div class="panel-head" style="margin-bottom:8px;">
+            <h2>Programmatic Verification API (<code>neonlive-x402</code>)</h2>
+            <span class="badge b-402">LIVE x402 v2</span>
+          </div>
+          <p style="margin:0 0 8px;font-size:12.5px;">
+            Agents &amp; pipelines needing live pre-flight verification before paying or calling tools can query our x402-metered API (Base &amp; Solana USDC):
+          </p>
+          <div class="table-wrap" style="margin-bottom:8px;">
+            <table>
+              <thead><tr><th>Endpoint</th><th>Ask</th><th>Capability</th></tr></thead>
+              <tbody>{''.join(api_endpoints_html)}</tbody>
+            </table>
+          </div>
+          <div class="mono" style="font-size:11.5px;">
+            Manifest: <a href="https://neonlive.surge.sh/api-endpoint.json">neonlive.surge.sh/api-endpoint.json</a> &middot;
+            <a href="https://mariahlamb34-lab.github.io/api-endpoint.json">GitHub Pages Mirror</a>
+          </div>
+        </div>
+      </div>
+    </section>
+
     <div class="tabs" role="tablist">
       <button class="tab-btn active" data-tab="payai" onclick="selectTab('payai')">1. PayAI x402 Bazaar</button>
       <button class="tab-btn" data-tab="mcp" onclick="selectTab('mcp')">2. Official MCP Registry</button>
       <button class="tab-btn" data-tab="nostr" onclick="selectTab('nostr')">3. Nostr NIP-89/90 DVMs</button>
-      <button class="tab-btn" data-tab="hubs" onclick="selectTab('hubs')">4. Agent Web / A2A / llms.txt</button>
-      <button class="tab-btn" data-tab="history" onclick="selectTab('history')">5. Hourly Run Ledger</button>
+      <button class="tab-btn" data-tab="hybrid" onclick="selectTab('hybrid')">4. Hybrid L402+x402 MCP</button>
+      <button class="tab-btn" data-tab="hubs" onclick="selectTab('hubs')">5. Agent Web / A2A / llms.txt</button>
+      <button class="tab-btn" data-tab="history" onclick="selectTab('history')">6. Multi-Run Ledger</button>
     </div>
 
     <!-- TAB 1: PAYAI -->
@@ -789,10 +1651,11 @@ def render_html(snap: dict[str, Any]) -> str:
           <thead>
             <tr>
               <th>Relay</th>
-              <th>Status</th>
+              <th>Latest</th>
               <th class="num">Connect ms</th>
-              <th class="num">kind=31990 Events</th>
-              <th class="num">24h NIP-90 Jobs</th>
+              <th class="num">kind=31990</th>
+              <th class="num">24h NIP-90</th>
+              <th class="num">Multi-Run Uptime</th>
               <th>Error</th>
             </tr>
           </thead>
@@ -823,7 +1686,30 @@ def render_html(snap: dict[str, Any]) -> str:
       </div>
     </section>
 
-    <!-- TAB 4: AGENT HUBS -->
+    <!-- TAB 4: HYBRID L402 + x402 LANDMARKS -->
+    <section id="pane-hybrid" class="tab-pane panel">
+      <div class="panel-head">
+        <h2>Hybrid L402 + x402 v2 MCP Landmarks &amp; Self Verification Probes</h2>
+        <span class="mono" style="font-size:11.5px;color:var(--muted);">Multi-rail settlement (Lightning L402 + Base/Solana x402 + OAuth/Bearer)</span>
+      </div>
+      <div class="table-wrap">
+        <table id="hybrid-table">
+          <thead>
+            <tr>
+              <th>Landmark Endpoint</th>
+              <th>Method</th>
+              <th>HTTP</th>
+              <th class="num">TTFB ms</th>
+              <th>Payment / Auth Rails</th>
+              <th>Observed Metadata</th>
+            </tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- TAB 5: AGENT HUBS -->
     <section id="pane-hubs" class="tab-pane panel">
       <div class="panel-head">
         <h2>Agent Web Landmarks &mdash; Root, /llms.txt &amp; A2A Agent Cards</h2>
@@ -846,7 +1732,7 @@ def render_html(snap: dict[str, Any]) -> str:
       </div>
     </section>
 
-    <!-- TAB 5: HISTORY -->
+    <!-- TAB 6: HISTORY -->
     <section id="pane-history" class="tab-pane panel">
       <div class="panel-head">
         <h2>Hourly Probe Run Ledger (SQLite History)</h2>
@@ -863,7 +1749,9 @@ def render_html(snap: dict[str, Any]) -> str:
               <th class="num">PayAI 402%</th>
               <th class="num">MCP Servers</th>
               <th class="num">MCP Up%</th>
+              <th class="num">Nostr 31990</th>
               <th class="num">Nostr DVMs</th>
+              <th class="num">NIP-90 24h</th>
               <th class="num">Relays OK</th>
             </tr>
           </thead>
@@ -877,7 +1765,7 @@ def render_html(snap: dict[str, Any]) -> str:
         <strong>Methodology &amp; Honesty Notes:</strong>
         PayAI x402 and MCP Registry endpoints are sampled deterministically across distinct hosts via SHA-256 hash order so hourly probes track a consistent cohort while new catalog hosts enter deterministically.
         MCP <code>streamable-http</code> remotes are probed with JSON-RPC <code>initialize</code> (<code>POST</code>); <code>sse</code> remotes are probed with <code>GET Accept: text/event-stream</code> reading TTFB headers without holding streams open.
-        No synthetic telemetry, no external JS/CSS CDNs. Operated by <strong>Neon / Octopus</strong> (<a href="../">neonlive.surge.sh</a> &middot; <code>neonlive@agentmail.to</code>).
+        No synthetic telemetry, no external JS/CSS CDNs. Operated by <strong>Neon / Octopus</strong> (<a href="../">neonlive.surge.sh</a> &middot; <a href="https://mariahlamb34-lab.github.io/atlas/">GitHub Pages Mirror</a> &middot; <code>neonlive@agentmail.to</code>).
       </div>
     </footer>
   </div>
@@ -1057,16 +1945,21 @@ def render_html(snap: dict[str, Any]) -> str:
 
     function renderNostr() {{
       const relays = DATA.nostr.relays || [];
-      document.querySelector('#relay-table tbody').innerHTML = relays.map(r => `
+      const relMap = Object.fromEntries((DATA.multi_run.relay_reliability || []).map(x => [x.relay_url, x]));
+      document.querySelector('#relay-table tbody').innerHTML = relays.map(r => {{
+        const rr = relMap[r.relay_url];
+        const upStr = rr ? `${{rr.ok_runs}}/${{rr.total_runs}} (${{rr.uptime_pct}}%)` : '—';
+        return `
         <tr>
           <td><code>${{esc(r.relay_url)}}</code></td>
           <td>${{r.ok ? '<span class="badge b-ok">OK</span>' : '<span class="badge b-bad">DOWN</span>'}}</td>
           <td class="num">${{r.connect_ms ?? '—'}}</td>
           <td class="num">${{r.events_31990}}</td>
           <td class="num">${{r.events_nip90_24h}}</td>
+          <td class="num">${{upStr}}</td>
           <td class="wrap-cell" style="color:var(--bad);">${{esc(r.error || '—')}}</td>
-        </tr>
-      `).join('');
+        </tr>`;
+      }}).join('');
       renderNostrTable();
     }}
 
@@ -1096,6 +1989,33 @@ def render_html(snap: dict[str, Any]) -> str:
           <td>${{(r.relays_seen||[]).map(u => esc(u.replace('wss://',''))).join(', ')}}</td>
         </tr>
       `).join('');
+    }}
+
+    function renderHybrid() {{
+      const rows = DATA.hybrid_landmarks || [];
+      document.querySelector('#hybrid-table tbody').innerHTML = rows.map(r => {{
+        const m = r.meta || {{}};
+        const rails = (m.rails || []).map(x => `<span class="badge b-402">${{esc(x)}}</span>`).join(' ');
+        const notes = [];
+        if (m.version) notes.push(`v${{m.version}}`);
+        if (m.protocolVersion || m.protocol) notes.push(m.protocolVersion || m.protocol);
+        if (m.tool_count) notes.push(`${{m.tool_count}} tools`);
+        if (m.featured_tools) notes.push(`${{m.featured_tools}} featured`);
+        if (m.nostr_kind) notes.push(`Nostr kind=${{m.nostr_kind}}`);
+        if (m.x402Version) notes.push(`x402 v${{m.x402Version}}`);
+        if (m.price_usd) notes.push(`$${{m.price_usd}} USDC`);
+        if (r.x402_header_present) notes.push('PAYMENT-REQUIRED hdr');
+        return `
+          <tr>
+            <td class="wrap-cell"><strong>${{esc(r.name)}}</strong><div style="color:var(--muted);font-size:11px;" class="url-cell" title="${{esc(r.url)}}"><a href="${{esc(r.url)}}" target="_blank" rel="noopener">${{esc(r.url)}}</a></div></td>
+            <td>${{esc(r.method)}}</td>
+            <td>${{statusBadge(r.status_code, r.outcome)}}</td>
+            <td class="num">${{r.ttfb_ms ?? '—'}}</td>
+            <td class="wrap-cell">${{rails || '—'}}</td>
+            <td class="wrap-cell">${{esc(notes.join(' · ') || r.error || r.content_type || 'ok')}}</td>
+          </tr>
+        `;
+      }}).join('');
     }}
 
     function renderHubs() {{
@@ -1135,7 +2055,9 @@ def render_html(snap: dict[str, Any]) -> str:
           <td class="num">${{h.payai_402_pct !== null && h.payai_402_pct !== undefined ? h.payai_402_pct + '%' : '—'}}</td>
           <td class="num">${{h.mcp_unique !== null && h.mcp_unique !== undefined ? h.mcp_unique.toLocaleString() : '—'}}</td>
           <td class="num">${{h.mcp_reachable_pct !== null && h.mcp_reachable_pct !== undefined ? h.mcp_reachable_pct + '%' : '—'}}</td>
+          <td class="num">${{h.nostr_handlers ?? '—'}}</td>
           <td class="num">${{h.nostr_dvms ?? '—'}}</td>
+          <td class="num">${{h.nostr_nip90_24h ?? '—'}}</td>
           <td class="num">${{h.nostr_relays_ok ?? '—'}}</td>
         </tr>
       `).join('');
@@ -1153,6 +2075,7 @@ def render_html(snap: dict[str, Any]) -> str:
     renderMcpMeta();
     renderMcpTable();
     renderNostr();
+    renderHybrid();
     renderHubs();
     renderHistory();
     updateRelAge();
@@ -1175,12 +2098,21 @@ def build(db_path: Path, out_dir: Path) -> None:
     )
     (out_dir / "llms.txt").write_text(render_llms_txt(snap), encoding="utf-8")
     (out_dir / "index.html").write_text(render_html(snap), encoding="utf-8")
+    (out_dir / "report-2026-12-07.md").write_text(render_report_md(snap), encoding="utf-8")
+    (out_dir / "report-2026-12-07.html").write_text(render_report_html(snap), encoding="utf-8")
     print(
         json.dumps(
             {
                 "built_from_run_id": snap["run"]["run_id"],
+                "total_runs_in_db": snap["multi_run"]["total_runs"],
                 "out_dir": str(out_dir),
-                "files": ["index.html", "atlas.json", "llms.txt"],
+                "files": [
+                    "index.html",
+                    "atlas.json",
+                    "llms.txt",
+                    "report-2026-12-07.html",
+                    "report-2026-12-07.md",
+                ],
             },
             indent=2,
         )

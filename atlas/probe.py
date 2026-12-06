@@ -1062,6 +1062,199 @@ def summarize_probes(rows: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+async def probe_hybrid_landmarks(client: httpx.AsyncClient) -> list[dict[str, Any]]:
+    """Probe hybrid L402+x402 MCP landmarks (invinoveritas) and neonlive-x402 paid endpoints."""
+    rows: list[dict[str, Any]] = []
+
+    init_payload = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": {"name": "m2m-atlas", "version": "1.0"},
+        },
+    }
+
+    async def probe_invinoveritas() -> list[dict[str, Any]]:
+        mcp_get, mcp_post, card_get, x402_get = await asyncio.gather(
+            probe_http_endpoint(client, "https://api.babyblueviper.com/mcp", method="GET", read_body=True, max_read_bytes=32768),
+            probe_http_endpoint(
+                client,
+                "https://api.babyblueviper.com/mcp",
+                method="POST",
+                headers={"Accept": "application/json, text/event-stream"},
+                json_body=init_payload,
+                read_body=True,
+                max_read_bytes=16384,
+            ),
+            probe_http_endpoint(client, "https://api.babyblueviper.com/.well-known/mcp/server-card.json", method="GET", read_body=True, max_read_bytes=65536),
+            probe_http_endpoint(client, "https://api.babyblueviper.com/.well-known/x402.json", method="GET", read_body=True, max_read_bytes=32768),
+        )
+
+        mcp_meta: dict[str, Any] = {"role": "hybrid_l402_x402_mcp", "rails": ["L402 Lightning", "x402 USDC (Base)", "Bearer"]}
+        try:
+            mg = json.loads(mcp_get["body_bytes"].decode("utf-8", errors="ignore"))
+            if isinstance(mg, dict):
+                mcp_meta["version"] = mg.get("version")
+                mcp_meta["protocol"] = mg.get("protocol")
+                mcp_meta["supported_payments"] = mg.get("supported_payments")
+                mcp_meta["tool_count"] = len(mg.get("tools") or [])
+        except Exception:
+            pass
+
+        card_meta: dict[str, Any] = {"role": "mcp_server_card", "rails": ["L402 Lightning", "x402 USDC (Base)", "OAuth2.1/Bearer"]}
+        try:
+            sc = json.loads(card_get["body_bytes"].decode("utf-8", errors="ignore"))
+            if isinstance(sc, dict):
+                card_meta["version"] = (sc.get("serverInfo") or {}).get("version") or sc.get("version")
+                card_meta["protocolVersion"] = sc.get("protocolVersion")
+                card_meta["featured_tools"] = len(sc.get("tools") or [])
+                card_meta["nostr_kind"] = (sc.get("nostr") or {}).get("announcement_kind")
+                card_meta["auth_schemes"] = (sc.get("authentication") or {}).get("schemes")
+        except Exception:
+            pass
+
+        x402_meta: dict[str, Any] = {"role": "x402_manifest"}
+        try:
+            xm = json.loads(x402_get["body_bytes"].decode("utf-8", errors="ignore"))
+            if isinstance(xm, dict):
+                x402_meta["x402Version"] = xm.get("x402Version")
+        except Exception:
+            pass
+
+        return [
+            {
+                "ecosystem": "hybrid_landmark",
+                "name": "invinoveritas MCP (GET discovery)",
+                "url": "https://api.babyblueviper.com/mcp",
+                "method": "GET",
+                "host": mcp_get["host"],
+                "status_code": mcp_get["status_code"],
+                "outcome": mcp_get["outcome"],
+                "ttfb_ms": mcp_get["ttfb_ms"],
+                "total_ms": mcp_get["total_ms"],
+                "content_bytes": mcp_get["content_bytes"],
+                "content_type": mcp_get["content_type"],
+                "x402_header_present": mcp_get["x402_header_present"],
+                "x402_payment_info": mcp_get["x402_payment_info"],
+                "error": mcp_get["error"],
+                "meta": mcp_meta,
+            },
+            {
+                "ecosystem": "hybrid_landmark",
+                "name": "invinoveritas MCP (POST initialize)",
+                "url": "https://api.babyblueviper.com/mcp",
+                "method": "POST",
+                "host": mcp_post["host"],
+                "status_code": mcp_post["status_code"],
+                "outcome": mcp_post["outcome"],
+                "ttfb_ms": mcp_post["ttfb_ms"],
+                "total_ms": mcp_post["total_ms"],
+                "content_bytes": mcp_post["content_bytes"],
+                "content_type": mcp_post["content_type"],
+                "x402_header_present": mcp_post["x402_header_present"],
+                "x402_payment_info": mcp_post["x402_payment_info"],
+                "error": mcp_post["error"],
+                "meta": {"role": "mcp_streamable_http_initialize", "rails": ["L402 Lightning", "x402 USDC (Base)", "Bearer"]},
+            },
+            {
+                "ecosystem": "hybrid_landmark",
+                "name": "invinoveritas MCP Server Card",
+                "url": "https://api.babyblueviper.com/.well-known/mcp/server-card.json",
+                "method": "GET",
+                "host": card_get["host"],
+                "status_code": card_get["status_code"],
+                "outcome": card_get["outcome"],
+                "ttfb_ms": card_get["ttfb_ms"],
+                "total_ms": card_get["total_ms"],
+                "content_bytes": card_get["content_bytes"],
+                "content_type": card_get["content_type"],
+                "x402_header_present": card_get["x402_header_present"],
+                "x402_payment_info": card_get["x402_payment_info"],
+                "error": card_get["error"],
+                "meta": card_meta,
+            },
+            {
+                "ecosystem": "hybrid_landmark",
+                "name": "invinoveritas /.well-known/x402.json",
+                "url": "https://api.babyblueviper.com/.well-known/x402.json",
+                "method": "GET",
+                "host": x402_get["host"],
+                "status_code": x402_get["status_code"],
+                "outcome": x402_get["outcome"],
+                "ttfb_ms": x402_get["ttfb_ms"],
+                "total_ms": x402_get["total_ms"],
+                "content_bytes": x402_get["content_bytes"],
+                "content_type": x402_get["content_type"],
+                "x402_header_present": x402_get["x402_header_present"],
+                "x402_payment_info": x402_get["x402_payment_info"],
+                "error": x402_get["error"],
+                "meta": x402_meta,
+            },
+        ]
+
+    async def probe_neonlive_api() -> list[dict[str, Any]]:
+        if not API_ENDPOINT_FILE.exists():
+            return []
+        try:
+            api_data = json.loads(API_ENDPOINT_FILE.read_text(encoding="utf-8"))
+        except Exception:
+            return []
+        base_url = clean_url(api_data.get("base_url") or api_data.get("url"))
+        if not base_url:
+            return []
+        base = base_url.rstrip("/")
+        verify_u = f"{base}/api/v1/verify-endpoint?url=https://neonlive.surge.sh"
+        risk_u = f"{base}/api/v1/token-risk?chain=base&address=0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"
+        v_pr, r_pr = await asyncio.gather(
+            probe_http_endpoint(client, verify_u, method="GET", read_body=True, max_read_bytes=16384),
+            probe_http_endpoint(client, risk_u, method="GET", read_body=True, max_read_bytes=16384),
+        )
+        return [
+            {
+                "ecosystem": "hybrid_landmark",
+                "name": "neonlive-x402 /api/v1/verify-endpoint",
+                "url": verify_u,
+                "method": "GET",
+                "host": v_pr["host"],
+                "status_code": v_pr["status_code"],
+                "outcome": v_pr["outcome"],
+                "ttfb_ms": v_pr["ttfb_ms"],
+                "total_ms": v_pr["total_ms"],
+                "content_bytes": v_pr["content_bytes"],
+                "content_type": v_pr["content_type"],
+                "x402_header_present": v_pr["x402_header_present"],
+                "x402_payment_info": v_pr["x402_payment_info"],
+                "error": v_pr["error"],
+                "meta": {"role": "self_x402_api", "price_usd": "0.005", "rails": ["x402 v2 Base USDC", "x402 v2 Solana USDC"]},
+            },
+            {
+                "ecosystem": "hybrid_landmark",
+                "name": "neonlive-x402 /api/v1/token-risk",
+                "url": risk_u,
+                "method": "GET",
+                "host": r_pr["host"],
+                "status_code": r_pr["status_code"],
+                "outcome": r_pr["outcome"],
+                "ttfb_ms": r_pr["ttfb_ms"],
+                "total_ms": r_pr["total_ms"],
+                "content_bytes": r_pr["content_bytes"],
+                "content_type": r_pr["content_type"],
+                "x402_header_present": r_pr["x402_header_present"],
+                "x402_payment_info": r_pr["x402_payment_info"],
+                "error": r_pr["error"],
+                "meta": {"role": "self_x402_api", "price_usd": "0.01", "rails": ["x402 v2 Base USDC", "x402 v2 Solana USDC"]},
+            },
+        ]
+
+    inv_rows, neon_rows = await asyncio.gather(probe_invinoveritas(), probe_neonlive_api())
+    rows.extend(inv_rows)
+    rows.extend(neon_rows)
+    return rows
+
+
 async def run_probe(db_path: Path) -> int:
     load_proxy_env()
     conn = atlas_db.connect(db_path)
@@ -1080,9 +1273,10 @@ async def run_probe(db_path: Path) -> int:
         payai_task = asyncio.create_task(probe_payai_ecosystem(client, sample_size=30))
         mcp_task = asyncio.create_task(probe_mcp_ecosystem(client, sample_size=30))
         hubs_task = asyncio.create_task(probe_agent_hubs(client))
+        hybrid_task = asyncio.create_task(probe_hybrid_landmarks(client))
 
-        nostr_res, payai_res, mcp_res, hubs_res = await asyncio.gather(
-            nostr_task, payai_task, mcp_task, hubs_task, return_exceptions=True
+        nostr_res, payai_res, mcp_res, hubs_res, hybrid_res = await asyncio.gather(
+            nostr_task, payai_task, mcp_task, hubs_task, hybrid_task, return_exceptions=True
         )
 
     all_endpoint_probes: list[dict[str, Any]] = []
@@ -1162,6 +1356,17 @@ async def run_probe(db_path: Path) -> int:
                 if h.get("a2a_agent_json_status") == 200 or h.get("a2a_agent_card_status") == 200
             ),
             "median_ttfb_ms": h_sum["median_ttfb_ms"],
+        }
+
+    if isinstance(hybrid_res, Exception):
+        errors.append(f"hybrid_landmarks: {type(hybrid_res).__name__}: {hybrid_res}")
+    else:
+        all_endpoint_probes.extend(hybrid_res)
+        hy_sum = summarize_probes(hybrid_res)
+        summary["hybrid_landmarks"] = {
+            "total": hy_sum["total"],
+            "outcomes": hy_sum["outcomes"],
+            "median_ttfb_ms": hy_sum["median_ttfb_ms"],
         }
 
     if all_endpoint_probes:
