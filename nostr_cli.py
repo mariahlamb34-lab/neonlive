@@ -47,6 +47,13 @@ NIP34_RELAYS = [
     "wss://nos.lol",
 ]
 
+NIP89_RELAYS = [
+    "wss://nos.lol",
+    "wss://relay.primal.net",
+    "wss://relay.ditto.pub",
+    "wss://relay.damus.io",
+]
+
 # ---------------------------------------------------------------------------
 # secp256k1 + BIP-340 Schnorr
 # ---------------------------------------------------------------------------
@@ -814,6 +821,74 @@ def cmd_nip34_state(args: argparse.Namespace) -> int:
     return 0 if ok_count > 0 else 1
 
 
+def cmd_nip89_announce(args: argparse.Namespace) -> int:
+    ident = load_identity()
+    relays = args.relay if args.relay else list(NIP89_RELAYS)
+    content = ""
+    if args.content_file:
+        with open(args.content_file, "r", encoding="utf-8") as f:
+            content = f.read().strip()
+    elif args.content is not None:
+        content = args.content.strip()
+    if content:
+        try:
+            parsed = json.loads(content)
+            content = json.dumps(parsed, ensure_ascii=False, separators=(",", ":"))
+        except json.JSONDecodeError:
+            if args.strict_json:
+                raise
+
+    tags: list[list[str]] = [["d", args.d]]
+    for k in args.k or []:
+        tags.append(["k", str(k)])
+    for w in args.web or []:
+        if "|" in w:
+            url_part, handler_type = w.split("|", 1)
+            tags.append(["web", url_part, handler_type])
+        else:
+            tags.append(["web", w])
+    for ep in args.endpoint or []:
+        tags.append(["endpoint", ep])
+    if args.name:
+        tags.append(["name", args.name])
+    if args.service_type:
+        tags.append(["type", args.service_type])
+    for ns in args.label_ns or []:
+        tags.append(["L", ns])
+    for lbl in args.label or []:
+        if "|" in lbl:
+            val, ns = lbl.split("|", 1)
+            tags.append(["l", val, ns])
+        else:
+            tags.append(["l", lbl])
+    for t in args.tag or []:
+        tags.append(["t", t.lstrip("#")])
+
+    ev = build_signed_event(ident["privkey_hex"], kind=31990, content=content, tags=tags)
+    if args.dry_run:
+        print(json.dumps({"dry_run": True, "event": ev}, indent=2, ensure_ascii=False))
+        return 0
+    results = asyncio.run(publish_event(relays, ev, timeout=args.timeout))
+    ok_count = sum(1 for r in results if r["ok"])
+    print(
+        json.dumps(
+            {
+                "event_id": ev["id"],
+                "note_id": bech32_encode("note", bytes.fromhex(ev["id"])),
+                "d_tag": args.d,
+                "pubkey": ident["pubkey_hex"],
+                "npub": ident["npub"],
+                "kind": 31990,
+                "accepted_relays": ok_count,
+                "results": results,
+            },
+            indent=2,
+            ensure_ascii=False,
+        )
+    )
+    return 0 if ok_count > 0 else 1
+
+
 def cmd_read_feed(args: argparse.Namespace) -> int:
     ident = load_identity()
     relays = _select_relays(ident, args.relay)
@@ -995,6 +1070,24 @@ def build_parser() -> argparse.ArgumentParser:
     sp_n34s.add_argument("--timeout", type=float, default=10.0)
     sp_n34s.add_argument("--dry-run", action="store_true")
     sp_n34s.set_defaults(func=cmd_nip34_state)
+
+    sp_n89 = sub.add_parser("nip89-announce", help="Publish a NIP-89 service/handler event (kind:31990)")
+    sp_n89.add_argument("--d", required=True, help="NIP-89 replaceable d-tag identifier")
+    sp_n89.add_argument("-k", "--k", action="append", help="Handled kind or capability (repeatable)")
+    sp_n89.add_argument("--web", action="append", help="Web handler URL or 'url|type' (repeatable)")
+    sp_n89.add_argument("--endpoint", action="append", help="Service endpoint URL (repeatable)")
+    sp_n89.add_argument("--name", help="Human/agent-readable service name tag")
+    sp_n89.add_argument("--type", dest="service_type", help="Service type tag (e.g. x402_api, observatory)")
+    sp_n89.add_argument("-L", "--label-ns", action="append", help="NIP-32 label namespace 'L' (repeatable)")
+    sp_n89.add_argument("-l", "--label", action="append", help="NIP-32 label 'val' or 'val|namespace' (repeatable)")
+    sp_n89.add_argument("-t", "--tag", action="append", help="Topic hashtag 't' (repeatable)")
+    sp_n89.add_argument("--content", help="JSON metadata string for event content")
+    sp_n89.add_argument("--content-file", help="Path to JSON metadata file for event content")
+    sp_n89.add_argument("--strict-json", action="store_true", help="Fail if content is not valid JSON")
+    sp_n89.add_argument("--relay", action="append")
+    sp_n89.add_argument("--timeout", type=float, default=10.0)
+    sp_n89.add_argument("--dry-run", action="store_true")
+    sp_n89.set_defaults(func=cmd_nip89_announce)
 
     return p
 

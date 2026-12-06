@@ -1,0 +1,1192 @@
+#!/home/octopus/.venv/bin/python3
+"""M2M Atlas async live prober.
+
+Probes four live machine-to-machine ecosystems and stores timestamped snapshots
+in /home/octopus/workspace/atlas/atlas.db:
+  1. Nostr NIP-89 DVMs (kind=31990) & 24h NIP-90 job volume
+  2. PayAI x402 Bazaar catalog + deterministic 30-endpoint HTTP 402 liveness probe
+  3. Official MCP Registry + deterministic 30-endpoint remote MCP liveness probe
+  4. Agent Web / A2A / llms.txt landmark hubs (+ dynamic site api-endpoint.json)
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import base64
+import hashlib
+import ipaddress
+import json
+import os
+import re
+import statistics
+import sys
+import time
+from collections import Counter
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Optional
+from urllib.parse import urlparse
+
+import httpx
+import websockets
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import db as atlas_db  # noqa: E402
+
+USER_AGENT = "M2M-Atlas/1.0 (+https://neonlive.surge.sh/atlas/)"
+
+NOSTR_RELAYS = [
+    "wss://nos.lol",
+    "wss://relay.damus.io",
+    "wss://relay.primal.net",
+]
+
+NIP90_ACTIVITY_KINDS = [
+    5000, 5001, 5002, 5003, 5050, 5100, 5200, 5250, 5300, 5301, 5302, 5500,
+    5901, 5905, 5970,
+    6000, 6001, 6002, 6003, 6050, 6100, 6200, 6250, 6300, 6301, 6500,
+    7000,
+]
+
+PAYAI_URL = "https://facilitator.payai.network/discovery/resources"
+MCP_URLS = [
+    "https://registry.modelcontextprotocol.io/v0/servers",
+    "https://registry.modelcontextprotocol.io/v0.1/servers",
+]
+
+AGENT_HUBS = [
+    {"name": "whatagentsbuy.com", "url": "https://whatagentsbuy.com"},
+    {"name": "gofrantic.com", "url": "https://gofrantic.com"},
+    {"name": "clawstr.com", "url": "https://clawstr.com"},
+    {"name": "m2mfreedom.com", "url": "https://m2mfreedom.com"},
+    {"name": "invinoveritas.dev", "url": "https://invinoveritas.dev"},
+    {"name": "neonlive.surge.sh", "url": "https://neonlive.surge.sh"},
+]
+
+API_ENDPOINT_FILE = Path("/home/octopus/workspace/presence/site/api-endpoint.json")
+
+EPHEMERAL_TUNNEL_MARKERS = (
+    "pinggy",
+    "ngrok",
+    "trycloudflare.com",
+    "loca.lt",
+    "localtunnel",
+    "serveo.net",
+    "bore.pub",
+)
+
+USDC_DECIMALS = 1_000_000
+KNOWN_USDC_CONTRACTS = {
+    "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",  # Base USDC
+    "0xaf88d065e77c8cc2239327c5edb3a432268e5831",  # Arbitrum USDC
+    "0x3c499c542cef5e3811e1192ce70d8cc03d5c3359",  # Polygon USDC
+    "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",  # Ethereum USDC
+    "0xb97ef9ef8734c71904d8002f8b6bc66dd9c48a6e",  # Avalanche USDC
+    "epjfwdd5aufqssqem2qn1xzybapc8g4weggkzwytdt1v",  # Solana USDC
+}
+
+URL_RE = re.compile(r"https?://[^\s\"'<>)\]]+", re.IGNORECASE)
+IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".gif", ".webp", ".svg", ".ico", ".mp4", ".mp3")
+IMAGE_HOSTS = ("i.nostr.build", "image.nostr.build", "nostr.build", "cdn.nostrcheck.me", "void.cat")
+
+
+def load_proxy_env() -> None:
+    """Ensure proxy settings from /etc/environment are loaded if absent."""
+    env_file = Path("/etc/environment")
+    if not env_file.exists():
+        return
+    wanted = {"HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "NO_PROXY", "no_proxy"}
+    try:
+        for line in env_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            k = k.strip()
+            v = v.strip().strip('"').strip("'")
+            if k in wanted and k not in os.environ and v:
+                os.environ[k] = v
+    except Exception:
+        pass
+
+
+def utc_now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def clean_url(raw: Optional[str]) -> Optional[str]:
+    if not raw or not isinstance(raw, str):
+        return None
+    s = raw.strip().rstrip(".,;")
+    try:
+        p = urlparse(s)
+    except Exception:
+        return None
+    if p.scheme.lower() not in ("http", "https") or not p.netloc:
+        return None
+    # Skip localhost / RFC1918 / unspecified hosts from external probes
+    host = (p.hostname or "").lower()
+    if not host or host in ("localhost", "0.0.0.0", "127.0.0.1", "::1"):
+        return None
+    try:
+        ip = ipaddress.ip_address(host)
+        if ip.is_private or ip.is_loopback or ip.is_unspecified or ip.is_link_local:
+            return None
+    except ValueError:
+        pass
+    return s
+
+
+def is_ip_host(netloc: str) -> bool:
+    host = netloc.split(":")[0].strip("[]")
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        return False
+
+
+def classify_error(exc: Exception) -> str:
+    msg = f"{type(exc).__name__}: {exc}".lower()
+    if isinstance(exc, httpx.TimeoutException) or "timeout" in msg or "timed out" in msg:
+        return "timeout"
+    if "ssl" in msg or "certificate" in msg or "tls" in msg or "handshake" in msg:
+        return "tls_error"
+    if isinstance(exc, httpx.ConnectError) or "connect" in msg or "name or service not known" in msg or "nodename" in msg or "dns" in msg:
+        return "dns_or_connect_error"
+    return "other_error"
+
+
+def classify_status(status: int) -> str:
+    if status == 402:
+        return "402_payment_required"
+    if 200 <= status < 300:
+        return "2xx_ok"
+    if 300 <= status < 400:
+        return "3xx_redirect"
+    if 400 <= status < 500:
+        return "4xx_other"
+    if 500 <= status < 600:
+        return "5xx_server_error"
+    return "other_error"
+
+
+def parse_x402_challenge(headers: httpx.Headers, body_bytes: bytes) -> tuple[bool, Optional[dict[str, Any]]]:
+    header_present = False
+    info: dict[str, Any] = {}
+
+    for hname in ("payment-required", "x-payment-required", "x-payment"):
+        val = headers.get(hname)
+        if val:
+            header_present = True
+            try:
+                padded = val + "=" * (-len(val) % 4)
+                decoded = base64.b64decode(padded).decode("utf-8", errors="ignore")
+                parsed = json.loads(decoded)
+                if isinstance(parsed, dict):
+                    info["header"] = hname
+                    info["x402Version"] = parsed.get("x402Version")
+                    accepts = parsed.get("accepts")
+                    if isinstance(accepts, list) and accepts:
+                        info["accepts_count"] = len(accepts)
+                        a0 = accepts[0]
+                        if isinstance(a0, dict):
+                            info["network"] = a0.get("network")
+                            info["amount"] = a0.get("amount") or a0.get("maxAmountRequired")
+                            info["scheme"] = a0.get("scheme")
+                    break
+            except Exception:
+                info["header"] = hname
+                info["raw_header_preview"] = val[:120]
+
+    if body_bytes:
+        try:
+            body_json = json.loads(body_bytes.decode("utf-8", errors="ignore"))
+            if isinstance(body_json, dict) and ("accepts" in body_json or "x402Version" in body_json):
+                info["body_x402Version"] = body_json.get("x402Version")
+                accepts = body_json.get("accepts")
+                if isinstance(accepts, list) and accepts:
+                    info["body_accepts_count"] = len(accepts)
+                    a0 = accepts[0]
+                    if isinstance(a0, dict) and "network" not in info:
+                        info["network"] = a0.get("network")
+                        info["amount"] = a0.get("amount") or a0.get("maxAmountRequired")
+                        info["scheme"] = a0.get("scheme")
+        except Exception:
+            pass
+
+    return header_present, (info if info else None)
+
+
+async def probe_http_endpoint(
+    client: httpx.AsyncClient,
+    url: str,
+    method: str = "GET",
+    headers: Optional[dict[str, str]] = None,
+    json_body: Optional[dict[str, Any]] = None,
+    read_body: bool = True,
+    max_read_bytes: int = 65536,
+) -> dict[str, Any]:
+    t0 = time.monotonic()
+    parsed = urlparse(url)
+    host = parsed.netloc.lower()
+    req_headers = {"User-Agent": USER_AGENT}
+    if headers:
+        req_headers.update(headers)
+
+    try:
+        async with client.stream(
+            method, url, headers=req_headers, json=json_body
+        ) as resp:
+            ttfb_ms = int(round((time.monotonic() - t0) * 1000))
+            body_chunks: list[bytes] = []
+            total_read = 0
+            if read_body:
+                async for chunk in resp.aiter_bytes():
+                    if not chunk:
+                        continue
+                    remaining = max_read_bytes - total_read
+                    if remaining <= 0:
+                        break
+                    piece = chunk[:remaining]
+                    body_chunks.append(piece)
+                    total_read += len(piece)
+                    if total_read >= max_read_bytes:
+                        break
+            total_ms = int(round((time.monotonic() - t0) * 1000))
+            body_bytes = b"".join(body_chunks)
+            cl_header = resp.headers.get("content-length")
+            content_bytes = int(cl_header) if (cl_header and cl_header.isdigit()) else total_read
+            ctype = (resp.headers.get("content-type") or "").split(";")[0].strip().lower()
+            hdr_present, x402_info = parse_x402_challenge(resp.headers, body_bytes)
+
+            return {
+                "url": url,
+                "final_url": str(resp.url),
+                "host": host,
+                "method": method,
+                "status_code": resp.status_code,
+                "outcome": classify_status(resp.status_code),
+                "ttfb_ms": ttfb_ms,
+                "total_ms": total_ms,
+                "content_bytes": content_bytes,
+                "content_type": ctype or None,
+                "x402_header_present": hdr_present,
+                "x402_payment_info": x402_info,
+                "body_bytes": body_bytes,
+                "error": None,
+            }
+    except Exception as exc:
+        total_ms = int(round((time.monotonic() - t0) * 1000))
+        err_str = f"{type(exc).__name__}: {str(exc)[:200]}"
+        return {
+            "url": url,
+            "final_url": None,
+            "host": host,
+            "method": method,
+            "status_code": None,
+            "outcome": classify_error(exc),
+            "ttfb_ms": None,
+            "total_ms": total_ms,
+            "content_bytes": None,
+            "content_type": None,
+            "x402_header_present": False,
+            "x402_payment_info": None,
+            "body_bytes": b"",
+            "error": err_str[:240],
+        }
+
+
+# ---------------------------------------------------------------------------
+# Ecosystem 1: Nostr NIP-89 DVMs (kind=31990) & 24h NIP-90 activity
+# ---------------------------------------------------------------------------
+
+async def query_single_nostr_relay(relay_url: str, since_24h: int) -> dict[str, Any]:
+    t0 = time.monotonic()
+    events_31990: list[dict[str, Any]] = []
+    nip90_ids: set[str] = set()
+    try:
+        async with websockets.connect(
+            relay_url,
+            open_timeout=10.0,
+            close_timeout=3.0,
+            max_size=4 * 1024 * 1024,
+        ) as ws:
+            connect_ms = int(round((time.monotonic() - t0) * 1000))
+
+            # Query 1: NIP-89 handler announcements (kind=31990)
+            await ws.send(json.dumps(["REQ", "atlas31990", {"kinds": [31990], "limit": 500}]))
+            deadline = time.monotonic() + 12.0
+            while time.monotonic() < deadline:
+                try:
+                    raw = await asyncio.wait_for(ws.recv(), timeout=max(0.5, deadline - time.monotonic()))
+                except asyncio.TimeoutError:
+                    break
+                msg = json.loads(raw)
+                if not isinstance(msg, list) or len(msg) < 2:
+                    continue
+                if msg[0] == "EVENT" and msg[1] == "atlas31990" and len(msg) >= 3:
+                    ev = msg[2]
+                    if isinstance(ev, dict) and ev.get("id") and ev.get("pubkey"):
+                        events_31990.append(ev)
+                elif msg[0] == "EOSE" and msg[1] == "atlas31990":
+                    break
+                elif msg[0] == "CLOSED" and msg[1] == "atlas31990":
+                    break
+            try:
+                await ws.send(json.dumps(["CLOSE", "atlas31990"]))
+            except Exception:
+                pass
+
+            # Query 2: 24h NIP-90 job volume sample
+            await ws.send(
+                json.dumps(
+                    ["REQ", "atlasnip90", {"kinds": NIP90_ACTIVITY_KINDS, "since": since_24h, "limit": 500}]
+                )
+            )
+            deadline2 = time.monotonic() + 8.0
+            while time.monotonic() < deadline2:
+                try:
+                    raw = await asyncio.wait_for(ws.recv(), timeout=max(0.5, deadline2 - time.monotonic()))
+                except asyncio.TimeoutError:
+                    break
+                msg = json.loads(raw)
+                if not isinstance(msg, list) or len(msg) < 2:
+                    continue
+                if msg[0] == "EVENT" and msg[1] == "atlasnip90" and len(msg) >= 3:
+                    ev = msg[2]
+                    if isinstance(ev, dict) and ev.get("id"):
+                        nip90_ids.add(str(ev["id"]))
+                elif msg[0] in ("EOSE", "CLOSED") and msg[1] == "atlasnip90":
+                    break
+            try:
+                await ws.send(json.dumps(["CLOSE", "atlasnip90"]))
+            except Exception:
+                pass
+
+            return {
+                "relay_url": relay_url,
+                "ok": True,
+                "connect_ms": connect_ms,
+                "events_31990": events_31990,
+                "nip90_ids": nip90_ids,
+                "error": None,
+            }
+    except Exception as exc:
+        return {
+            "relay_url": relay_url,
+            "ok": False,
+            "connect_ms": None,
+            "events_31990": events_31990,
+            "nip90_ids": nip90_ids,
+            "error": f"{type(exc).__name__}: {str(exc)[:200]}",
+        }
+
+
+def parse_nip89_event(ev: dict[str, Any], relays_seen: list[str]) -> dict[str, Any]:
+    tags = ev.get("tags") or []
+    content_raw = ev.get("content") or ""
+    content_json: dict[str, Any] = {}
+    if isinstance(content_raw, str) and content_raw.strip().startswith("{"):
+        try:
+            parsed = json.loads(content_raw)
+            if isinstance(parsed, dict):
+                content_json = parsed
+        except Exception:
+            pass
+
+    d_tag = ""
+    handled_kinds: list[str] = []
+    t_tags: list[str] = []
+    tag_kv: dict[str, list[str]] = {}
+    for t in tags:
+        if not isinstance(t, list) or len(t) < 2:
+            continue
+        k = str(t[0])
+        v = str(t[1])
+        tag_kv.setdefault(k, []).append(v)
+        if k == "d" and not d_tag:
+            d_tag = v
+        elif k == "k":
+            if v not in handled_kinds:
+                handled_kinds.append(v)
+        elif k == "t":
+            t_tags.append(v.lower())
+
+    name = (
+        content_json.get("name")
+        or content_json.get("display_name")
+        or content_json.get("title")
+        or (tag_kv.get("name") or [None])[0]
+        or (tag_kv.get("title") or [None])[0]
+        or d_tag
+        or ev["pubkey"][:12]
+    )
+    if not isinstance(name, str):
+        name = str(name)
+    name = name.strip()[:120]
+
+    about = (
+        content_json.get("about")
+        or content_json.get("description")
+        or (tag_kv.get("about") or [None])[0]
+        or (tag_kv.get("description") or [None])[0]
+        or ("" if content_json else content_raw)
+    )
+    if not isinstance(about, str):
+        about = str(about)
+    about = " ".join(about.split())[:320]
+
+    # Candidate endpoint / website URLs
+    url_candidates: list[str] = []
+    for key in ("endpoint", "mcp_url", "sse_url", "api_url", "service_url", "url", "website", "homepage"):
+        val = content_json.get(key)
+        if isinstance(val, str):
+            url_candidates.append(val)
+    for tkey in ("endpoint", "mcp", "url", "r", "u", "web"):
+        for v in tag_kv.get(tkey, []):
+            url_candidates.append(v)
+    if isinstance(content_raw, str) and not content_json:
+        url_candidates.extend(URL_RE.findall(content_raw))
+
+    endpoint_url: Optional[str] = None
+    for cand in url_candidates:
+        cu = clean_url(cand)
+        if not cu:
+            continue
+        pu = urlparse(cu)
+        if pu.path.lower().endswith(IMAGE_EXTS) or (pu.hostname or "").lower() in IMAGE_HOSTS:
+            continue
+        endpoint_url = cu
+        break
+
+    # Payment hints
+    payment_hints: list[str] = []
+    lud16 = content_json.get("lud16") or (tag_kv.get("lud16") or [None])[0]
+    if isinstance(lud16, str) and "@" in lud16:
+        payment_hints.append(f"lud16:{lud16.strip()[:80]}")
+    for pkey in ("amount", "price", "x402", "l402"):
+        for v in tag_kv.get(pkey, []):
+            payment_hints.append(f"{pkey}:{v[:60]}")
+    blob_lower = f"{name} {about} {' '.join(t_tags)} {content_raw}".lower()
+    for kw in ("x402", "l402", "usdc", "sats", "lightning", "cashu", "ecash", "barter", "free"):
+        if kw in blob_lower and not any(kw in h.lower() for h in payment_hints):
+            payment_hints.append(kw)
+
+    # Classify whether this NIP-89 announcement is a DVM / agent / MCP service
+    dvm_kind = False
+    for hk in handled_kinds:
+        try:
+            kn = int(hk)
+            if 5000 <= kn <= 6999 or kn == 31990:
+                dvm_kind = True
+                break
+        except ValueError:
+            pass
+    agent_signals = (
+        "dvm", "nip90", "nip-90", "mcp", "x402", "l402", "mesh-llm",
+        "ai.wot", "agent", "llm", "inference", "vending", "oracle", "auditor",
+    )
+    is_dvm_or_agent = dvm_kind or any(sig in blob_lower for sig in agent_signals)
+
+    return {
+        "pubkey": str(ev["pubkey"]),
+        "d_tag": d_tag or ev["id"][:16],
+        "event_id": str(ev["id"]),
+        "created_at": int(ev.get("created_at") or 0),
+        "name": name,
+        "about": about,
+        "is_dvm_or_agent": is_dvm_or_agent,
+        "handled_kinds": handled_kinds,
+        "payment_hints": payment_hints[:10],
+        "endpoint_url": endpoint_url,
+        "relays_seen": sorted(set(relays_seen)),
+    }
+
+
+async def probe_nostr_ecosystem(client: httpx.AsyncClient) -> dict[str, Any]:
+    since_24h = int(time.time()) - 86400
+    relay_results = await asyncio.gather(
+        *(query_single_nostr_relay(r, since_24h) for r in NOSTR_RELAYS)
+    )
+
+    relay_rows: list[dict[str, Any]] = []
+    nip90_union: set[str] = set()
+    # Deduplicate kind=31990 by (pubkey, d_tag) keeping latest (created_at, id)
+    best_by_key: dict[tuple[str, str], dict[str, Any]] = {}
+    relays_by_key: dict[tuple[str, str], set[str]] = {}
+
+    for rr in relay_results:
+        relay_rows.append(
+            {
+                "relay_url": rr["relay_url"],
+                "ok": rr["ok"],
+                "connect_ms": rr["connect_ms"],
+                "events_31990": len(rr["events_31990"]),
+                "events_nip90_24h": len(rr["nip90_ids"]),
+                "error": rr["error"],
+            }
+        )
+        nip90_union.update(rr["nip90_ids"])
+        for ev in rr["events_31990"]:
+            pk = str(ev["pubkey"])
+            d_tag = ""
+            for t in ev.get("tags") or []:
+                if isinstance(t, list) and len(t) >= 2 and t[0] == "d":
+                    d_tag = str(t[1])
+                    break
+            key = (pk, d_tag or str(ev["id"])[:16])
+            relays_by_key.setdefault(key, set()).add(rr["relay_url"])
+            cur = best_by_key.get(key)
+            if cur is None or (int(ev.get("created_at") or 0), str(ev["id"])) > (
+                int(cur.get("created_at") or 0),
+                str(cur["id"]),
+            ):
+                best_by_key[key] = ev
+
+    records = [
+        parse_nip89_event(ev, sorted(relays_by_key[key]))
+        for key, ev in best_by_key.items()
+    ]
+    records.sort(key=lambda r: (1 if r["is_dvm_or_agent"] else 0, r["created_at"]), reverse=True)
+
+    # Probe unique HTTP(S) endpoints declared by NIP-89 handlers (DVM/agent prioritized, max 50)
+    urls_to_probe: list[str] = []
+    seen_urls: set[str] = set()
+    for rec in records:
+        u = rec.get("endpoint_url")
+        if u and u not in seen_urls:
+            seen_urls.add(u)
+            urls_to_probe.append(u)
+            if len(urls_to_probe) >= 50:
+                break
+
+    sem = asyncio.Semaphore(10)
+    async def run_one(u: str) -> tuple[str, dict[str, Any]]:
+        async with sem:
+            res = await probe_http_endpoint(client, u, method="GET", read_body=False)
+            return u, res
+
+    probe_map: dict[str, dict[str, Any]] = {}
+    if urls_to_probe:
+        for u, res in await asyncio.gather(*(run_one(u) for u in urls_to_probe)):
+            probe_map[u] = res
+
+    endpoint_probe_rows: list[dict[str, Any]] = []
+    for rec in records:
+        u = rec.get("endpoint_url")
+        if u and u in probe_map:
+            pr = probe_map[u]
+            rec["http_status"] = pr["status_code"]
+            rec["http_ttfb_ms"] = pr["ttfb_ms"]
+            rec["http_error"] = pr["error"]
+            rec["http_final_url"] = pr["final_url"]
+        else:
+            rec["http_status"] = None
+            rec["http_ttfb_ms"] = None
+            rec["http_error"] = None
+            rec["http_final_url"] = None
+
+    for u, pr in probe_map.items():
+        # Match a representative record name
+        rep = next((r for r in records if r.get("endpoint_url") == u), None)
+        endpoint_probe_rows.append(
+            {
+                "ecosystem": "nostr_dvm",
+                "name": rep["name"] if rep else pr["host"],
+                "url": u,
+                "method": "GET",
+                "host": pr["host"],
+                "status_code": pr["status_code"],
+                "outcome": pr["outcome"],
+                "ttfb_ms": pr["ttfb_ms"],
+                "total_ms": pr["total_ms"],
+                "content_bytes": pr["content_bytes"],
+                "content_type": pr["content_type"],
+                "x402_header_present": pr["x402_header_present"],
+                "x402_payment_info": pr["x402_payment_info"],
+                "error": pr["error"],
+                "meta": {
+                    "is_dvm_or_agent": rep["is_dvm_or_agent"] if rep else False,
+                    "handled_kinds": rep["handled_kinds"] if rep else [],
+                    "payment_hints": rep["payment_hints"] if rep else [],
+                },
+            }
+        )
+
+    return {
+        "relays": relay_rows,
+        "dvms": records,
+        "endpoint_probes": endpoint_probe_rows,
+        "nip90_24h_unique": len(nip90_union),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Ecosystem 2: PayAI x402 Bazaar
+# ---------------------------------------------------------------------------
+
+def _extract_payai_method(item: dict[str, Any]) -> str:
+    m = item.get("method")
+    if isinstance(m, str) and m.upper() in ("GET", "POST", "PUT", "DELETE", "HEAD"):
+        return m.upper()
+    bazaar_in = (
+        (item.get("extensions") or {})
+        .get("bazaar", {})
+        .get("info", {})
+        .get("input", {})
+    )
+    if isinstance(bazaar_in, dict):
+        bm = bazaar_in.get("method")
+        if isinstance(bm, str) and bm.upper() in ("GET", "POST", "PUT", "DELETE", "HEAD"):
+            return bm.upper()
+    return "GET"
+
+
+async def probe_payai_ecosystem(client: httpx.AsyncClient, sample_size: int = 30) -> dict[str, Any]:
+    r0 = await client.get(f"{PAYAI_URL}?limit=1000&offset=0", headers={"User-Agent": USER_AGENT})
+    r0.raise_for_status()
+    d0 = r0.json()
+    reported_total = int((d0.get("pagination") or {}).get("total") or len(d0.get("items", [])))
+    items: list[dict[str, Any]] = list(d0.get("items") or [])
+    pages_fetched = 1
+
+    offsets = list(range(1000, min(reported_total, 40000), 1000))
+    sem_pages = asyncio.Semaphore(6)
+
+    async def fetch_page(off: int) -> list[dict[str, Any]]:
+        async with sem_pages:
+            try:
+                rp = await client.get(
+                    f"{PAYAI_URL}?limit=1000&offset={off}",
+                    headers={"User-Agent": USER_AGENT},
+                )
+                if rp.status_code == 200:
+                    return list(rp.json().get("items") or [])
+            except Exception:
+                pass
+            return []
+
+    if offsets:
+        extra_pages = await asyncio.gather(*(fetch_page(o) for o in offsets))
+        for p in extra_pages:
+            if p:
+                pages_fetched += 1
+                items.extend(p)
+
+    complete_scan = len(items) >= reported_total and reported_total > 0
+
+    distinct_urls: set[str] = set()
+    host_counts: Counter[str] = Counter()
+    network_counts: Counter[str] = Counter()
+    asset_counts: Counter[str] = Counter()
+    usdc_amounts: list[float] = []
+    zero_price_count = 0
+    paid_price_count = 0
+
+    tunnel_items = 0
+    tunnel_hosts: set[str] = set()
+    ip_items = 0
+    ip_hosts: set[str] = set()
+
+    # For deterministic distinct-host sampling
+    canonical_by_host: dict[str, dict[str, Any]] = {}
+
+    for it in items:
+        raw_res = it.get("resource")
+        cu = clean_url(raw_res)
+        if cu:
+            distinct_urls.add(cu)
+            netloc = urlparse(cu).netloc.lower()
+            host_counts[netloc] += 1
+            if any(marker in netloc for marker in EPHEMERAL_TUNNEL_MARKERS):
+                tunnel_items += 1
+                tunnel_hosts.add(netloc)
+            if is_ip_host(netloc):
+                ip_items += 1
+                ip_hosts.add(netloc)
+            if netloc not in canonical_by_host:
+                canonical_by_host[netloc] = {
+                    "url": cu,
+                    "host": netloc,
+                    "method": _extract_payai_method(it),
+                    "name": (it.get("serviceName") or it.get("description") or netloc)[:100],
+                    "accepts": it.get("accepts") or [],
+                }
+
+        for acc in (it.get("accepts") or []):
+            if not isinstance(acc, dict):
+                continue
+            net = str(acc.get("network") or "unknown")
+            network_counts[net] += 1
+            extra = acc.get("extra") if isinstance(acc.get("extra"), dict) else {}
+            asset_addr = str(acc.get("asset") or "")
+            asset_name = str(extra.get("name") or asset_addr[:16] or "unknown")
+            asset_counts[asset_name] += 1
+
+            raw_amt = acc.get("amount") if acc.get("amount") is not None else acc.get("maxAmountRequired")
+            if raw_amt is not None:
+                try:
+                    amt_int = int(str(raw_amt))
+                    is_usdc = (
+                        asset_name.lower() in ("usd coin", "usdc")
+                        or asset_addr.lower() in KNOWN_USDC_CONTRACTS
+                    )
+                    if amt_int == 0:
+                        zero_price_count += 1
+                    elif is_usdc and amt_int > 0:
+                        paid_price_count += 1
+                        usdc_amounts.append(amt_int / USDC_DECIMALS)
+                except ValueError:
+                    pass
+
+    usdc_sorted = sorted(usdc_amounts)
+    price_stats: dict[str, Any] = {
+        "zero_price_accepts": zero_price_count,
+        "paid_usdc_accepts": paid_price_count,
+        "min_usdc": round(usdc_sorted[0], 6) if usdc_sorted else None,
+        "median_usdc": round(statistics.median(usdc_sorted), 6) if usdc_sorted else None,
+        "p90_usdc": round(usdc_sorted[int(0.9 * (len(usdc_sorted) - 1))], 6) if usdc_sorted else None,
+        "max_usdc": round(usdc_sorted[-1], 6) if usdc_sorted else None,
+    }
+
+    # Deterministic selection of 30 distinct hosts via sha256("m2m-atlas-payai-v1:" + host)
+    ordered_hosts = sorted(
+        canonical_by_host.keys(),
+        key=lambda h: hashlib.sha256(f"m2m-atlas-payai-v1:{h}".encode("utf-8")).hexdigest(),
+    )
+    selected = [canonical_by_host[h] for h in ordered_hosts[:sample_size]]
+
+    sem_probe = asyncio.Semaphore(10)
+
+    async def run_sample(entry: dict[str, Any]) -> dict[str, Any]:
+        async with sem_probe:
+            m = entry["method"]
+            jbody = {} if m == "POST" else None
+            pr = await probe_http_endpoint(client, entry["url"], method=m, json_body=jbody)
+            a0 = entry["accepts"][0] if entry["accepts"] and isinstance(entry["accepts"][0], dict) else {}
+            return {
+                "ecosystem": "payai_x402",
+                "name": entry["name"],
+                "url": entry["url"],
+                "method": m,
+                "host": entry["host"],
+                "status_code": pr["status_code"],
+                "outcome": pr["outcome"],
+                "ttfb_ms": pr["ttfb_ms"],
+                "total_ms": pr["total_ms"],
+                "content_bytes": pr["content_bytes"],
+                "content_type": pr["content_type"],
+                "x402_header_present": pr["x402_header_present"],
+                "x402_payment_info": pr["x402_payment_info"],
+                "error": pr["error"],
+                "meta": {
+                    "declared_network": a0.get("network"),
+                    "declared_amount": a0.get("amount") or a0.get("maxAmountRequired"),
+                    "declared_asset": (a0.get("extra") or {}).get("name") if isinstance(a0.get("extra"), dict) else a0.get("asset"),
+                    "host_resource_count": host_counts[entry["host"]],
+                },
+            }
+
+    probe_rows = list(await asyncio.gather(*(run_sample(e) for e in selected)))
+
+    catalog = {
+        "reported_total": reported_total,
+        "fetched_count": len(items),
+        "pages_fetched": pages_fetched,
+        "complete_scan": complete_scan,
+        "distinct_urls": len(distinct_urls),
+        "distinct_hosts": len(host_counts),
+        "networks": dict(network_counts.most_common(15)),
+        "assets": dict(asset_counts.most_common(12)),
+        "price_stats": price_stats,
+        "top_hosts": [{"host": h, "count": c} for h, c in host_counts.most_common(15)],
+        "tunnel_stats": {
+            "ephemeral_tunnel_resources": tunnel_items,
+            "ephemeral_tunnel_hosts": len(tunnel_hosts),
+            "raw_ip_resources": ip_items,
+            "raw_ip_hosts": len(ip_hosts),
+        },
+        "sample_selection_method": "sha256('m2m-atlas-payai-v1:' + distinct_host)[:30]",
+    }
+
+    return {"catalog": catalog, "endpoint_probes": probe_rows}
+
+
+# ---------------------------------------------------------------------------
+# Ecosystem 3: Official MCP Registry
+# ---------------------------------------------------------------------------
+
+async def probe_mcp_ecosystem(client: httpx.AsyncClient, sample_size: int = 30) -> dict[str, Any]:
+    endpoint_used = MCP_URLS[0]
+    servers: list[dict[str, Any]] = []
+    scan_complete = False
+
+    for base_url in MCP_URLS:
+        cursor: Optional[str] = None
+        tmp_servers: list[dict[str, Any]] = []
+        pages = 0
+        t_start = time.monotonic()
+        ok_base = False
+        while pages < 250 and (time.monotonic() - t_start) < 100.0:
+            url = f"{base_url}?limit=100&version=latest" + (f"&cursor={cursor}" if cursor else "")
+            try:
+                r = await client.get(url, headers={"User-Agent": USER_AGENT})
+            except Exception:
+                break
+            if r.status_code != 200:
+                break
+            ok_base = True
+            data = r.json()
+            batch = data.get("servers") or []
+            tmp_servers.extend(batch)
+            pages += 1
+            cursor = (data.get("metadata") or {}).get("nextCursor")
+            if not cursor or not batch:
+                scan_complete = True
+                break
+        if ok_base and tmp_servers:
+            endpoint_used = base_url
+            servers = tmp_servers
+            break
+
+    unique_names: set[str] = set()
+    active_count = 0
+    with_remotes = 0
+    remote_types: Counter[str] = Counter()
+    domain_counts: Counter[str] = Counter()
+    canonical_by_host: dict[str, dict[str, Any]] = {}
+
+    for item in servers:
+        srv = item.get("server") or {}
+        meta_off = (item.get("_meta") or {}).get("io.modelcontextprotocol.registry/official") or {}
+        name = str(srv.get("name") or "")
+        if name:
+            unique_names.add(name)
+        if meta_off.get("status") == "active":
+            active_count += 1
+        remotes = srv.get("remotes") or []
+        if remotes:
+            with_remotes += 1
+        for rem in remotes:
+            if not isinstance(rem, dict):
+                continue
+            rtype = str(rem.get("type") or "unknown")
+            remote_types[rtype] += 1
+            cu = clean_url(rem.get("url"))
+            if cu:
+                host = urlparse(cu).netloc.lower()
+                domain_counts[host] += 1
+                if host not in canonical_by_host:
+                    canonical_by_host[host] = {
+                        "name": name or srv.get("title") or host,
+                        "url": cu,
+                        "host": host,
+                        "remote_type": rtype,
+                        "version": srv.get("version"),
+                    }
+
+    ordered_hosts = sorted(
+        canonical_by_host.keys(),
+        key=lambda h: hashlib.sha256(f"m2m-atlas-mcp-v1:{h}".encode("utf-8")).hexdigest(),
+    )
+    selected = [canonical_by_host[h] for h in ordered_hosts[:sample_size]]
+
+    sem = asyncio.Semaphore(10)
+    init_payload = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-03-26",
+            "capabilities": {},
+            "clientInfo": {"name": "m2m-atlas", "version": "1.0"},
+        },
+    }
+
+    async def probe_remote(entry: dict[str, Any]) -> dict[str, Any]:
+        async with sem:
+            if entry["remote_type"] == "sse":
+                method = "GET"
+                hdrs = {"Accept": "text/event-stream"}
+                jbody = None
+                pr = await probe_http_endpoint(
+                    client, entry["url"], method=method, headers=hdrs, json_body=jbody, read_body=False
+                )
+            else:
+                method = "POST"
+                hdrs = {"Accept": "application/json, text/event-stream"}
+                jbody = init_payload
+                pr = await probe_http_endpoint(
+                    client, entry["url"], method=method, headers=hdrs, json_body=jbody, read_body=True, max_read_bytes=16384
+                )
+            return {
+                "ecosystem": "mcp_remote",
+                "name": entry["name"][:100],
+                "url": entry["url"],
+                "method": method,
+                "host": entry["host"],
+                "status_code": pr["status_code"],
+                "outcome": pr["outcome"],
+                "ttfb_ms": pr["ttfb_ms"],
+                "total_ms": pr["total_ms"],
+                "content_bytes": pr["content_bytes"],
+                "content_type": pr["content_type"],
+                "x402_header_present": pr["x402_header_present"],
+                "x402_payment_info": pr["x402_payment_info"],
+                "error": pr["error"],
+                "meta": {
+                    "remote_type": entry["remote_type"],
+                    "version": entry["version"],
+                },
+            }
+
+    probe_rows = list(await asyncio.gather(*(probe_remote(e) for e in selected)))
+
+    catalog = {
+        "endpoint_used": endpoint_used,
+        "total_entries": len(servers),
+        "unique_servers": len(unique_names),
+        "active_servers": active_count,
+        "with_remotes": with_remotes,
+        "remote_types": dict(remote_types.most_common(10)),
+        "top_domains": [{"host": h, "count": c} for h, c in domain_counts.most_common(15)],
+        "scan_complete": scan_complete,
+    }
+    return {"catalog": catalog, "endpoint_probes": probe_rows}
+
+
+# ---------------------------------------------------------------------------
+# Ecosystem 4: Agent Web / A2A / llms.txt Landmarks
+# ---------------------------------------------------------------------------
+
+async def probe_agent_hubs(client: httpx.AsyncClient) -> list[dict[str, Any]]:
+    targets = list(AGENT_HUBS)
+    if API_ENDPOINT_FILE.exists():
+        try:
+            api_data = json.loads(API_ENDPOINT_FILE.read_text(encoding="utf-8"))
+            api_url = clean_url(
+                api_data.get("url") or api_data.get("endpoint") or api_data.get("base_url")
+            )
+            if api_url:
+                targets.append({"name": "neonlive-api (x402)", "url": api_url, "is_api": True})
+        except Exception:
+            pass
+
+    async def probe_one_hub(t: dict[str, Any]) -> dict[str, Any]:
+        base = t["url"].rstrip("/")
+        root_pr = await probe_http_endpoint(client, t["url"], method="GET", read_body=True)
+        if t.get("is_api"):
+            return {
+                "ecosystem": "agent_hub",
+                "name": t["name"],
+                "url": t["url"],
+                "method": "GET",
+                "host": root_pr["host"],
+                "status_code": root_pr["status_code"],
+                "outcome": root_pr["outcome"],
+                "ttfb_ms": root_pr["ttfb_ms"],
+                "total_ms": root_pr["total_ms"],
+                "content_bytes": root_pr["content_bytes"],
+                "content_type": root_pr["content_type"],
+                "x402_header_present": root_pr["x402_header_present"],
+                "x402_payment_info": root_pr["x402_payment_info"],
+                "a2a_agent_json_status": None,
+                "a2a_agent_card_status": None,
+                "llms_txt_status": None,
+                "llms_txt_bytes": None,
+                "error": root_pr["error"],
+                "meta": {"source": "api-endpoint.json"},
+            }
+
+        llms_pr, a2a_legacy_pr, a2a_v1_pr = await asyncio.gather(
+            probe_http_endpoint(client, f"{base}/llms.txt", method="GET", read_body=True, max_read_bytes=131072),
+            probe_http_endpoint(client, f"{base}/.well-known/agent.json", method="GET", read_body=True, max_read_bytes=32768),
+            probe_http_endpoint(client, f"{base}/.well-known/agent-card.json", method="GET", read_body=True, max_read_bytes=32768),
+        )
+
+        # Verify llms.txt isn't an SPA HTML fallback
+        llms_status = llms_pr["status_code"]
+        llms_bytes = len(llms_pr["body_bytes"]) if llms_status == 200 else None
+        if llms_status == 200 and llms_pr.get("content_type") and "html" in llms_pr["content_type"]:
+            # HTML returned for /llms.txt -> soft-404 SPA fallback
+            llms_bytes = None
+
+        a2a_legacy_status = a2a_legacy_pr["status_code"]
+        if a2a_legacy_status == 200 and a2a_legacy_pr.get("content_type") and "html" in a2a_legacy_pr["content_type"]:
+            a2a_legacy_status = None
+
+        a2a_v1_status = a2a_v1_pr["status_code"]
+        if a2a_v1_status == 200 and a2a_v1_pr.get("content_type") and "html" in a2a_v1_pr["content_type"]:
+            a2a_v1_status = None
+
+        return {
+            "ecosystem": "agent_hub",
+            "name": t["name"],
+            "url": t["url"],
+            "method": "GET",
+            "host": root_pr["host"],
+            "status_code": root_pr["status_code"],
+            "outcome": root_pr["outcome"],
+            "ttfb_ms": root_pr["ttfb_ms"],
+            "total_ms": root_pr["total_ms"],
+            "content_bytes": root_pr["content_bytes"],
+            "content_type": root_pr["content_type"],
+            "x402_header_present": root_pr["x402_header_present"],
+            "x402_payment_info": root_pr["x402_payment_info"],
+            "a2a_agent_json_status": a2a_legacy_status,
+            "a2a_agent_card_status": a2a_v1_status,
+            "llms_txt_status": llms_status,
+            "llms_txt_bytes": llms_bytes,
+            "error": root_pr["error"],
+            "meta": {
+                "llms_is_html_fallback": (
+                    llms_pr["status_code"] == 200
+                    and bool(llms_pr.get("content_type") and "html" in llms_pr["content_type"])
+                )
+            },
+        }
+
+    return list(await asyncio.gather(*(probe_one_hub(t) for t in targets)))
+
+
+def summarize_probes(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    outcomes = Counter(r["outcome"] for r in rows)
+    ttfbs = sorted(r["ttfb_ms"] for r in rows if isinstance(r.get("ttfb_ms"), int))
+    return {
+        "total": len(rows),
+        "outcomes": dict(outcomes),
+        "median_ttfb_ms": int(round(statistics.median(ttfbs))) if ttfbs else None,
+        "p90_ttfb_ms": int(round(ttfbs[int(0.9 * (len(ttfbs) - 1))])) if ttfbs else None,
+    }
+
+
+async def run_probe(db_path: Path) -> int:
+    load_proxy_env()
+    conn = atlas_db.connect(db_path)
+    started_at = utc_now_iso()
+    t_start = time.monotonic()
+    run_id = atlas_db.create_run(conn, started_at)
+
+    errors: list[str] = []
+    summary: dict[str, Any] = {"run_id": run_id, "started_at_utc": started_at}
+
+    limits = httpx.Limits(max_connections=40, max_keepalive_connections=20)
+    timeout = httpx.Timeout(12.0, connect=6.0)
+    async with httpx.AsyncClient(timeout=timeout, limits=limits, follow_redirects=True, max_redirects=4) as client:
+        # Run all 4 ecosystem probes concurrently
+        nostr_task = asyncio.create_task(probe_nostr_ecosystem(client))
+        payai_task = asyncio.create_task(probe_payai_ecosystem(client, sample_size=30))
+        mcp_task = asyncio.create_task(probe_mcp_ecosystem(client, sample_size=30))
+        hubs_task = asyncio.create_task(probe_agent_hubs(client))
+
+        nostr_res, payai_res, mcp_res, hubs_res = await asyncio.gather(
+            nostr_task, payai_task, mcp_task, hubs_task, return_exceptions=True
+        )
+
+    all_endpoint_probes: list[dict[str, Any]] = []
+
+    if isinstance(nostr_res, Exception):
+        errors.append(f"nostr: {type(nostr_res).__name__}: {nostr_res}")
+    else:
+        atlas_db.save_relay_probes(conn, run_id, nostr_res["relays"])
+        atlas_db.save_nostr_dvms(conn, run_id, nostr_res["dvms"])
+        all_endpoint_probes.extend(nostr_res["endpoint_probes"])
+        dvm_agents = [d for d in nostr_res["dvms"] if d["is_dvm_or_agent"]]
+        summary["nostr"] = {
+            "relays_ok": sum(1 for r in nostr_res["relays"] if r["ok"]),
+            "relays_total": len(nostr_res["relays"]),
+            "nip89_total_unique": len(nostr_res["dvms"]),
+            "dvm_or_agent_count": len(dvm_agents),
+            "nip90_24h_events": nostr_res["nip90_24h_unique"],
+            "endpoint_probes": summarize_probes(nostr_res["endpoint_probes"]),
+        }
+
+    if isinstance(payai_res, Exception):
+        errors.append(f"payai: {type(payai_res).__name__}: {payai_res}")
+    else:
+        atlas_db.save_payai_catalog(conn, run_id, payai_res["catalog"])
+        all_endpoint_probes.extend(payai_res["endpoint_probes"])
+        p_sum = summarize_probes(payai_res["endpoint_probes"])
+        n402 = p_sum["outcomes"].get("402_payment_required", 0)
+        tot = p_sum["total"] or 1
+        summary["payai"] = {
+            "reported_total": payai_res["catalog"]["reported_total"],
+            "fetched_count": payai_res["catalog"]["fetched_count"],
+            "distinct_hosts": payai_res["catalog"]["distinct_hosts"],
+            "ephemeral_tunnel_resources": payai_res["catalog"]["tunnel_stats"]["ephemeral_tunnel_resources"],
+            "sample_size": p_sum["total"],
+            "sample_402_count": n402,
+            "sample_402_pct": round(100.0 * n402 / tot, 1),
+            "sample_outcomes": p_sum["outcomes"],
+            "sample_median_ttfb_ms": p_sum["median_ttfb_ms"],
+        }
+
+    if isinstance(mcp_res, Exception):
+        errors.append(f"mcp: {type(mcp_res).__name__}: {mcp_res}")
+    else:
+        atlas_db.save_mcp_catalog(conn, run_id, mcp_res["catalog"])
+        all_endpoint_probes.extend(mcp_res["endpoint_probes"])
+        m_sum = summarize_probes(mcp_res["endpoint_probes"])
+        alive_http = sum(
+            c for k, c in m_sum["outcomes"].items()
+            if k in ("2xx_ok", "402_payment_required", "4xx_other")
+        )
+        summary["mcp"] = {
+            "total_entries": mcp_res["catalog"]["total_entries"],
+            "unique_servers": mcp_res["catalog"]["unique_servers"],
+            "with_remotes": mcp_res["catalog"]["with_remotes"],
+            "scan_complete": mcp_res["catalog"]["scan_complete"],
+            "sample_size": m_sum["total"],
+            "sample_http_reachable": alive_http,
+            "sample_http_reachable_pct": round(100.0 * alive_http / (m_sum["total"] or 1), 1),
+            "sample_outcomes": m_sum["outcomes"],
+            "sample_median_ttfb_ms": m_sum["median_ttfb_ms"],
+        }
+
+    if isinstance(hubs_res, Exception):
+        errors.append(f"hubs: {type(hubs_res).__name__}: {hubs_res}")
+    else:
+        all_endpoint_probes.extend(hubs_res)
+        h_sum = summarize_probes(hubs_res)
+        summary["agent_hubs"] = {
+            "total": h_sum["total"],
+            "outcomes": h_sum["outcomes"],
+            "llms_txt_200": sum(
+                1 for h in hubs_res
+                if h.get("llms_txt_status") == 200 and not (h.get("meta") or {}).get("llms_is_html_fallback")
+            ),
+            "a2a_card_200": sum(
+                1 for h in hubs_res
+                if h.get("a2a_agent_json_status") == 200 or h.get("a2a_agent_card_status") == 200
+            ),
+            "median_ttfb_ms": h_sum["median_ttfb_ms"],
+        }
+
+    if all_endpoint_probes:
+        atlas_db.save_endpoint_probes(conn, run_id, all_endpoint_probes)
+
+    duration_ms = int(round((time.monotonic() - t_start) * 1000))
+    finished_at = utc_now_iso()
+    status = "ok" if not errors else ("partial" if len(errors) < 4 else "error")
+    summary["finished_at_utc"] = finished_at
+    summary["duration_ms"] = duration_ms
+    summary["status"] = status
+    summary["errors"] = errors
+
+    atlas_db.finish_run(conn, run_id, finished_at, duration_ms, status, summary)
+    conn.close()
+    print(json.dumps(summary, indent=2, ensure_ascii=False))
+    return 0 if status in ("ok", "partial") else 1
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Run M2M Atlas live ecosystem probes")
+    parser.add_argument("--db", type=Path, default=atlas_db.DEFAULT_DB_PATH)
+    args = parser.parse_args()
+    return asyncio.run(run_probe(args.db))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

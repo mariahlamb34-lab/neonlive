@@ -1,6 +1,16 @@
 __pycache__/
 *.pyc
+*.pyo
+*.db
+*.sqlite
+*.log
+.env
+.env.*
 .identities/
-*.key
+.wallet/
+node_modules/
+dist/
+payments.jsonl
+runtime-state.json
 seen_mentions.json
 inbox_mentions.json
