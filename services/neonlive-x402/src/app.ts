@@ -19,6 +19,7 @@ import {
 import { extractUrlToMarkdown } from "./endpoints/extract.js";
 import { analyzeTokenRisk } from "./endpoints/tokenRisk.js";
 import { verifyAgentEndpoint } from "./endpoints/verifyEndpoint.js";
+import { createMcpHandlers } from "./mcp.js";
 import {
   createX402RouteHandler,
   type FacilitatorDriver,
@@ -70,6 +71,7 @@ function renderLandingHtml(baseUrl: string): string {
       <li><a href="${baseUrl}/llms.txt"><code>GET /llms.txt</code></a> — Agent-readable service &amp; pricing specification</li>
       <li><a href="${baseUrl}/.well-known/x402.json"><code>GET /.well-known/x402.json</code></a> — Machine-readable x402 manifest &amp; Bazaar schemas</li>
       <li><a href="${baseUrl}/openapi.json"><code>GET /openapi.json</code></a> — OpenAPI 3.1.0 specification</li>
+      <li><a href="${baseUrl}/mcp"><code>POST /mcp</code></a> — Streamable-HTTP MCP server (<code>initialize</code>, <code>tools/list</code>, <code>tools/call</code>)</li>
       <li><a href="${PRESENCE_ENDPOINT_MANIFEST}"><code>${PRESENCE_ENDPOINT_MANIFEST}</code></a> — Stable pointer to current live endpoint URL</li>
     </ul>
   </div>
@@ -145,6 +147,7 @@ function buildServiceDirectoryJson(baseUrl: string, liveStatus: Awaited<ReturnTy
       { method: "GET", path: "/llms.txt", description: "Agent-readable service & pricing directory" },
       { method: "GET", path: "/.well-known/x402.json", description: "Machine-readable x402 & Bazaar resource manifest" },
       { method: "GET", path: "/openapi.json", description: "OpenAPI 3.1.0 schema" },
+      { method: "POST", path: "/mcp", description: "Streamable-HTTP MCP JSON-RPC 2.0 endpoint" },
     ],
     paid_endpoints: Object.values(PAID_ROUTES).map((r) => ({
       method: r.method,
@@ -173,18 +176,21 @@ export function createApp(
     "*",
     cors({
       origin: "*",
-      allowMethods: ["GET", "HEAD", "OPTIONS"],
+      allowMethods: ["GET", "HEAD", "POST", "OPTIONS"],
       allowHeaders: [
         "Content-Type",
         "Accept",
         "PAYMENT-SIGNATURE",
         "X-PAYMENT",
         "Authorization",
+        "Mcp-Session-Id",
+        "MCP-Protocol-Version",
       ],
       exposeHeaders: [
         "PAYMENT-REQUIRED",
         "PAYMENT-RESPONSE",
         "X-PAYMENT-RESPONSE",
+        "Mcp-Session-Id",
       ],
     })
   );
@@ -264,6 +270,7 @@ export function createApp(
 - Health Status: ${baseUrl}/health
 - Machine x402 Manifest: ${baseUrl}/.well-known/x402.json
 - OpenAPI 3.1 Spec: ${baseUrl}/openapi.json
+- Streamable-HTTP MCP: ${baseUrl}/mcp
 
 ## Payment Protocol (x402 v2 & v1)
 1. Call any \`/api/v1/*\` endpoint unpaid to receive HTTP \`402 Payment Required\` with \`PAYMENT-REQUIRED\` (base64 JSON) and Bazaar schema metadata.
@@ -431,6 +438,11 @@ export function createApp(
     options
   );
   app.on(["GET", "HEAD"], "/api/v1/verify-endpoint", verifyEndpointHandler);
+
+  // Free/Hybrid: Streamable-HTTP MCP endpoint (GET /mcp info, POST /mcp JSON-RPC 2.0)
+  const mcpHandlers = createMcpHandlers(app);
+  app.get("/mcp", mcpHandlers.handleGet);
+  app.post("/mcp", mcpHandlers.handlePost);
 
   app.notFound((c) =>
     c.json(

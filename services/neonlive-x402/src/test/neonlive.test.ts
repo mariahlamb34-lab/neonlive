@@ -345,3 +345,122 @@ test("Live extract and verify-endpoint handlers work end-to-end on real public t
   assert.ok(verified.protocols_detected.includes("nostr-nip05"));
   assert.ok(verified.discovery.nostr_nip05_names.includes("neonlive"));
 });
+
+test("Streamable-HTTP /mcp handles GET discovery, initialize, tools/list, quote_x402_call, and paid call_x402_endpoint", async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "neonlive-mcp-test-"));
+  const logFile = path.join(tmpDir, "payments.jsonl");
+  let settleCalls = 0;
+
+  const mockFacilitator: FacilitatorDriver = {
+    async verify() {
+      return {
+        isValid: true,
+        payer: "0x1111111111111111111111111111111111111111",
+        httpStatus: 200,
+      };
+    },
+    async settle(_v, _p, reqs) {
+      settleCalls += 1;
+      return {
+        success: true,
+        transaction: "0xdeadbeef",
+        network: String(reqs.network),
+        payer: "0x1111111111111111111111111111111111111111",
+        httpStatus: 200,
+      };
+    },
+  };
+
+  const app = createApp({ facilitatorDriver: mockFacilitator, paymentsLogPath: logFile });
+
+  const getRes = await app.request("https://neonlive-x402.onrender.com/mcp", {
+    headers: { Host: "neonlive-x402.onrender.com" },
+  });
+  assert.equal(getRes.status, 200);
+  const getMeta = (await getRes.json()) as { protocol: string; endpoint: string; tools: unknown[] };
+  assert.equal(getMeta.protocol, "mcp");
+  assert.equal(getMeta.endpoint, "https://neonlive-x402.onrender.com/mcp");
+  assert.equal(getMeta.tools.length, 4);
+
+  const initRes = await app.request("https://neonlive-x402.onrender.com/mcp", {
+    method: "POST",
+    headers: { Host: "neonlive-x402.onrender.com", "Content-Type": "application/json" },
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "initialize",
+      params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "test", version: "1.0" } },
+    }),
+  });
+  assert.equal(initRes.status, 200);
+  const initBody = (await initRes.json()) as { result: { protocolVersion: string; serverInfo: { name: string } } };
+  assert.equal(initBody.result.protocolVersion, "2025-03-26");
+  assert.equal(initBody.result.serverInfo.name, "neonlive-agent-intelligence");
+
+  const notifRes = await app.request("https://neonlive-x402.onrender.com/mcp", {
+    method: "POST",
+    headers: { Host: "neonlive-x402.onrender.com", "Content-Type": "application/json" },
+    body: JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
+  });
+  assert.equal(notifRes.status, 202);
+
+  const listRes = await app.request("https://neonlive-x402.onrender.com/mcp", {
+    method: "POST",
+    headers: { Host: "neonlive-x402.onrender.com", "Content-Type": "application/json" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" }),
+  });
+  assert.equal(listRes.status, 200);
+  const listBody = (await listRes.json()) as { result: { tools: Array<{ name: string }> } };
+  assert.deepEqual(
+    listBody.result.tools.map((t) => t.name),
+    ["get_x402_catalog", "get_service_health", "quote_x402_call", "call_x402_endpoint"]
+  );
+
+  const quoteRes = await app.request("https://neonlive-x402.onrender.com/mcp", {
+    method: "POST",
+    headers: { Host: "neonlive-x402.onrender.com", "Content-Type": "application/json" },
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      id: 3,
+      method: "tools/call",
+      params: { name: "quote_x402_call", arguments: { endpoint: "/api/v1/token-risk", chain: "base", address: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913" } },
+    }),
+  });
+  assert.equal(quoteRes.status, 200);
+  const quoteBody = (await quoteRes.json()) as {
+    result: { structuredContent: { status: number; payment_required_header: string; challenge: { resource: { url: string } } } };
+  };
+  assert.equal(quoteBody.result.structuredContent.status, 402);
+  assert.ok(quoteBody.result.structuredContent.payment_required_header);
+  assert.equal(quoteBody.result.structuredContent.challenge.resource.url, "https://neonlive-x402.onrender.com/api/v1/token-risk");
+  assert.equal(settleCalls, 0);
+
+  const sig = Buffer.from(
+    JSON.stringify({ x402Version: 2, accepted: { scheme: "exact", network: BASE_NETWORK_CAIP2 }, payload: { signature: "0xok" } })
+  ).toString("base64");
+  const paidRes = await app.request("https://neonlive-x402.onrender.com/mcp", {
+    method: "POST",
+    headers: { Host: "neonlive-x402.onrender.com", "Content-Type": "application/json" },
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      id: 4,
+      method: "tools/call",
+      params: {
+        name: "call_x402_endpoint",
+        arguments: {
+          endpoint: "/api/v1/verify-endpoint",
+          url: "https://neonlive.surge.sh/.well-known/nostr.json",
+          payment_signature: sig,
+        },
+      },
+    }),
+  });
+  assert.equal(paidRes.status, 200);
+  const paidBody = (await paidRes.json()) as {
+    result: { structuredContent: { status: number; payment_response_header: string; data: { ok: boolean } } };
+  };
+  assert.equal(paidBody.result.structuredContent.status, 200);
+  assert.equal(paidBody.result.structuredContent.data.ok, true);
+  assert.ok(paidBody.result.structuredContent.payment_response_header);
+  assert.equal(settleCalls, 1);
+});

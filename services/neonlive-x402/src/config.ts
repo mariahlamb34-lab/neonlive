@@ -104,6 +104,8 @@ const SAFE_TUNNEL_HOST_PATTERNS = [
   /^[a-z0-9-]+\.a\.free\.pinggy\.link$/i,
   /^[a-z0-9-]+\.pinggy\.link$/i,
   /^[a-z0-9-]+\.lhr\.life$/i,
+  /^[a-z0-9-]+\.onrender\.com$/i,
+  /^[a-z0-9-]+\.serveousercontent\.com$/i,
   /^neonlive\.surge\.sh$/i,
 ];
 
