@@ -106,6 +106,9 @@ const SAFE_TUNNEL_HOST_PATTERNS = [
   /^[a-z0-9-]+\.lhr\.life$/i,
   /^[a-z0-9-]+\.onrender\.com$/i,
   /^[a-z0-9-]+\.serveousercontent\.com$/i,
+  /^[a-z0-9-]+\.appwrite\.network$/i,
+  /^[a-z0-9-]+(?:\.[a-z0-9-]+)?\.appwrite\.run$/i,
+  /^[a-z0-9-]+\.pythonanywhere\.com$/i,
   /^neonlive\.surge\.sh$/i,
 ];
 

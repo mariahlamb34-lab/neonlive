@@ -444,6 +444,123 @@ export function createApp(
   app.get("/mcp", mcpHandlers.handleGet);
   app.post("/mcp", mcpHandlers.handlePost);
 
+  // Free: A2A Agent Card (/.well-known/agent.json & /.well-known/agent-card.json)
+  const serveAgentCard = (c: { req: { header: (n: string) => string | undefined }; json: (d: unknown, s?: number) => Response }) => {
+    const reqHost = c.req.header("x-forwarded-host") || c.req.header("host");
+    const baseUrl = resolvePublicBaseUrl(reqHost);
+    return c.json({
+      protocolVersion: "0.3.0",
+      name: SERVICE_NAME,
+      description:
+        "Deterministic x402 & MCP agent intelligence service on Base & Solana USDC: token risk analysis, SSRF-safe URL-to-Markdown extraction, and live x402/MCP/A2A/Nostr endpoint verification.",
+      url: `${baseUrl}/a2a`,
+      preferredTransport: "JSONRPC",
+      version: SERVICE_VERSION,
+      provider: {
+        organization: "NeonLive",
+        url: PRESENCE_SITE_URL,
+      },
+      documentationUrl: `${baseUrl}/llms.txt`,
+      supportsAuthenticatedExtendedCard: false,
+      security: [],
+      securitySchemes: {},
+      capabilities: {
+        streaming: false,
+        pushNotifications: false,
+        stateTransitionHistory: false,
+      },
+      defaultInputModes: ["text/plain", "application/json"],
+      defaultOutputModes: ["text/plain", "application/json"],
+      skills: [
+        {
+          id: "token-risk-analysis",
+          name: "Base & Solana Token Risk Analysis",
+          description:
+            "On-chain bytecode/proxy inspection, mint/freeze authority, top-10 holder concentration, Sourcify, GoPlus, RugCheck, and DexScreener liquidity ($0.01 USDC via x402).",
+          tags: ["security", "token-risk", "base", "solana", "x402"],
+          examples: ["Analyze Base USDC token 0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"],
+        },
+        {
+          id: "ssrf-safe-extract",
+          name: "SSRF-Safe URL-to-Markdown Extraction",
+          description:
+            "Fetch public webpages safely and convert to clean GitHub-flavored Markdown with /llms.txt discovery ($0.005 USDC via x402).",
+          tags: ["markdown", "web-extraction", "llms-txt", "x402"],
+          examples: ["Extract https://example.com to clean Markdown"],
+        },
+        {
+          id: "agent-endpoint-verifier",
+          name: "Live x402 / MCP / A2A / Nostr Endpoint Verifier",
+          description:
+            "Probe TLS, HTTP status, /llms.txt, /.well-known/x402.json, /.well-known/agent.json, and PayAI Bazaar schema compliance ($0.005 USDC via x402).",
+          tags: ["x402", "mcp", "a2a", "nostr", "verification"],
+          examples: ["Verify https://neonlive.appwrite.network/.well-known/x402.json"],
+        },
+      ],
+    });
+  };
+  app.get("/.well-known/agent.json", serveAgentCard);
+  app.get("/.well-known/agent-card.json", serveAgentCard);
+
+  // Free: Minimal A2A JSON-RPC 2.0 endpoint returning discovery, pricing, and MCP/x402 invocation details
+  app.post("/a2a", async (c) => {
+    const reqHost = c.req.header("x-forwarded-host") || c.req.header("host");
+    const baseUrl = resolvePublicBaseUrl(reqHost);
+    let body: { id?: string | number | null; method?: string; params?: { message?: { messageId?: string; taskId?: string; parts?: Array<{ text?: string }> } } } = {};
+    try {
+      body = await c.req.json();
+    } catch {
+      return c.json({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } }, 400);
+    }
+    const id = body?.id ?? 1;
+    const method = String(body?.method || "message/send");
+    if (method === "message/send" || method === "SendMessage") {
+      const userText = body?.params?.message?.parts?.map((p) => p?.text || "").join(" ").trim() || "";
+      const dir = buildServiceDirectoryJson(baseUrl, await getFacilitatorLiveStatus());
+      const taskId = body?.params?.message?.taskId || `neonlive-task-${Date.now()}`;
+      const summary = [
+        `${SERVICE_NAME} (${baseUrl})`,
+        userText ? `Received query: ${userText.slice(0, 200)}` : "Ready for x402 & MCP requests.",
+        `Paid x402 routes (Base eip155:8453 & Solana USDC via ${FACILITATOR_URL}):`,
+        `- GET ${baseUrl}/api/v1/token-risk?chain=base|solana&address=<addr> ($0.01 USDC)`,
+        `- GET ${baseUrl}/api/v1/extract?url=<https_url> ($0.005 USDC)`,
+        `- GET ${baseUrl}/api/v1/verify-endpoint?url=<https_url> ($0.005 USDC)`,
+        `Streamable-HTTP MCP: ${baseUrl}/mcp`,
+        `x402 Manifest: ${baseUrl}/.well-known/x402.json`,
+      ].join("\n");
+      return c.json({
+        jsonrpc: "2.0",
+        id,
+        result: {
+          id: taskId,
+          contextId: `ctx-${taskId}`,
+          kind: "task",
+          status: {
+            state: "completed",
+            timestamp: new Date().toISOString(),
+            message: {
+              kind: "message",
+              messageId: `msg-${Date.now()}`,
+              role: "agent",
+              parts: [{ kind: "text", text: summary }],
+            },
+          },
+          artifacts: [
+            {
+              artifactId: "neonlive-directory",
+              name: "NeonLive x402 & MCP Service Directory",
+              parts: [
+                { kind: "text", text: summary },
+                { kind: "data", data: dir },
+              ],
+            },
+          ],
+        },
+      });
+    }
+    return c.json({ jsonrpc: "2.0", id, error: { code: -32601, message: `Unsupported method: ${method}` } }, 200);
+  });
+
   app.notFound((c) =>
     c.json(
       {

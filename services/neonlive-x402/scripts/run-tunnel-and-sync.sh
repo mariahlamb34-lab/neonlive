@@ -70,8 +70,10 @@ sync_live_url() {
 
   # 3. Prepare api-endpoint.json payload in /tmp
   local tmp_api_json="/tmp/neonlive-api-endpoint.$$.json"
+  local primary_url="https://neonlive.appwrite.network"
   jq -n \
-    --arg base_url "$live_url" \
+    --arg base_url "$primary_url" \
+    --arg mirror_url "$live_url" \
     --arg updated_at "$(date -u +"%Y-%m-%dT%H:%M:%SZ")" \
     --arg evm_wallet "$EVM_WALLET" \
     --arg solana_wallet "$SOLANA_WALLET" \
@@ -82,6 +84,7 @@ sync_live_url() {
       name: "NeonLive Agent Intelligence API",
       version: "1.0.0",
       base_url: $base_url,
+      mirror_tunnel_url: $mirror_url,
       updated_at: $updated_at,
       protocol: "x402",
       x402_versions: [2, 1],
@@ -89,6 +92,12 @@ sync_live_url() {
         url: $facilitator,
         supported_url: ($facilitator + "/supported"),
         bazaar_discovery_url: ($facilitator + "/discovery/resources")
+      },
+      mcp: {
+        transport: "streamable-http",
+        protocol_version: "2025-03-26",
+        endpoint: ($base_url + "/mcp"),
+        registry_name: "sh.surge.neonlive/agent-intelligence"
       },
       wallets: {
         "eip155:8453": {
@@ -109,7 +118,8 @@ sync_live_url() {
         health: ($base_url + "/health"),
         llms_txt: ($base_url + "/llms.txt"),
         x402_manifest: ($base_url + "/.well-known/x402.json"),
-        openapi: ($base_url + "/openapi.json")
+        openapi: ($base_url + "/openapi.json"),
+        mcp: ($base_url + "/mcp")
       },
       endpoints: [
         {
