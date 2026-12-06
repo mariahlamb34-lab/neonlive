@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+.identities/
+*.key
+seen_mentions.json
+inbox_mentions.json
