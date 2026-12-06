@@ -1063,7 +1063,7 @@ def summarize_probes(rows: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 async def probe_hybrid_landmarks(client: httpx.AsyncClient) -> list[dict[str, Any]]:
-    """Probe hybrid L402+x402 MCP landmarks (invinoveritas) and neonlive-x402 paid endpoints."""
+    """Probe hybrid L402+x402 MCP + cryptographic proof landmarks (invinoveritas) and neonlive-x402 permanent endpoints."""
     rows: list[dict[str, Any]] = []
 
     init_payload = {
@@ -1078,7 +1078,7 @@ async def probe_hybrid_landmarks(client: httpx.AsyncClient) -> list[dict[str, An
     }
 
     async def probe_invinoveritas() -> list[dict[str, Any]]:
-        mcp_get, mcp_post, card_get, x402_get = await asyncio.gather(
+        mcp_get, mcp_post, card_get, x402_get, ledger_get, verify_proof_get = await asyncio.gather(
             probe_http_endpoint(client, "https://api.babyblueviper.com/mcp", method="GET", read_body=True, max_read_bytes=32768),
             probe_http_endpoint(
                 client,
@@ -1091,6 +1091,8 @@ async def probe_hybrid_landmarks(client: httpx.AsyncClient) -> list[dict[str, An
             ),
             probe_http_endpoint(client, "https://api.babyblueviper.com/.well-known/mcp/server-card.json", method="GET", read_body=True, max_read_bytes=65536),
             probe_http_endpoint(client, "https://api.babyblueviper.com/.well-known/x402.json", method="GET", read_body=True, max_read_bytes=32768),
+            probe_http_endpoint(client, "https://api.babyblueviper.com/ledger", method="GET", read_body=True, max_read_bytes=4194304),
+            probe_http_endpoint(client, "https://api.babyblueviper.com/verify-proof", method="GET", read_body=True, max_read_bytes=32768),
         )
 
         mcp_meta: dict[str, Any] = {"role": "hybrid_l402_x402_mcp", "rails": ["L402 Lightning", "x402 USDC (Base)", "Bearer"]}
@@ -1121,6 +1123,29 @@ async def probe_hybrid_landmarks(client: httpx.AsyncClient) -> list[dict[str, An
             xm = json.loads(x402_get["body_bytes"].decode("utf-8", errors="ignore"))
             if isinstance(xm, dict):
                 x402_meta["x402Version"] = xm.get("x402Version")
+        except Exception:
+            pass
+
+        ledger_meta: dict[str, Any] = {"role": "verifiable_ledger", "rails": ["Free Audit (Nostr NIP-01 + Bitcoin OTS)"]}
+        try:
+            lg = json.loads(ledger_get["body_bytes"].decode("utf-8", errors="ignore"))
+            if isinstance(lg, dict):
+                ledger_meta["schema_version"] = lg.get("schema_version")
+                ledger_meta["ledger_count"] = lg.get("count") if lg.get("count") is not None else len(lg.get("entries") or [])
+                ledger_meta["verifier_pubkey"] = lg.get("verifier_pubkey")
+                cps = lg.get("commitment_proof_spec") or {}
+                if isinstance(cps, dict) and cps.get("mechanism"):
+                    ledger_meta["mechanism"] = cps.get("mechanism")
+        except Exception:
+            pass
+
+        vproof_meta: dict[str, Any] = {"role": "proof_verifier", "rails": ["Free Public Endpoint"]}
+        try:
+            vp = json.loads(verify_proof_get["body_bytes"].decode("utf-8", errors="ignore"))
+            if isinstance(vp, dict):
+                vproof_meta["free"] = vp.get("free")
+                if vp.get("usage"):
+                    vproof_meta["usage"] = str(vp.get("usage"))[:140]
         except Exception:
             pass
 
@@ -1193,6 +1218,40 @@ async def probe_hybrid_landmarks(client: httpx.AsyncClient) -> list[dict[str, An
                 "error": x402_get["error"],
                 "meta": x402_meta,
             },
+            {
+                "ecosystem": "hybrid_landmark",
+                "name": "invinoveritas /ledger (commitment proofs)",
+                "url": "https://api.babyblueviper.com/ledger",
+                "method": "GET",
+                "host": ledger_get["host"],
+                "status_code": ledger_get["status_code"],
+                "outcome": ledger_get["outcome"],
+                "ttfb_ms": ledger_get["ttfb_ms"],
+                "total_ms": ledger_get["total_ms"],
+                "content_bytes": ledger_get["content_bytes"],
+                "content_type": ledger_get["content_type"],
+                "x402_header_present": ledger_get["x402_header_present"],
+                "x402_payment_info": ledger_get["x402_payment_info"],
+                "error": ledger_get["error"],
+                "meta": ledger_meta,
+            },
+            {
+                "ecosystem": "hybrid_landmark",
+                "name": "invinoveritas /verify-proof",
+                "url": "https://api.babyblueviper.com/verify-proof",
+                "method": "GET",
+                "host": verify_proof_get["host"],
+                "status_code": verify_proof_get["status_code"],
+                "outcome": verify_proof_get["outcome"],
+                "ttfb_ms": verify_proof_get["ttfb_ms"],
+                "total_ms": verify_proof_get["total_ms"],
+                "content_bytes": verify_proof_get["content_bytes"],
+                "content_type": verify_proof_get["content_type"],
+                "x402_header_present": verify_proof_get["x402_header_present"],
+                "x402_payment_info": verify_proof_get["x402_payment_info"],
+                "error": verify_proof_get["error"],
+                "meta": vproof_meta,
+            },
         ]
 
     async def probe_neonlive_api() -> list[dict[str, Any]]:
@@ -1206,13 +1265,120 @@ async def probe_hybrid_landmarks(client: httpx.AsyncClient) -> list[dict[str, An
         if not base_url:
             return []
         base = base_url.rstrip("/")
+        health_u = f"{base}/health"
+        mcp_u = f"{base}/mcp"
+        agent_u = f"{base}/.well-known/agent.json"
         verify_u = f"{base}/api/v1/verify-endpoint?url=https://neonlive.surge.sh"
         risk_u = f"{base}/api/v1/token-risk?chain=base&address=0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"
-        v_pr, r_pr = await asyncio.gather(
+        reg_u = "https://registry.modelcontextprotocol.io/v0.1/servers/sh.surge.neonlive%2Fagent-intelligence/versions/latest"
+        h_pr, m_pr, a_pr, v_pr, r_pr, reg_pr = await asyncio.gather(
+            probe_http_endpoint(client, health_u, method="GET", read_body=True, max_read_bytes=16384),
+            probe_http_endpoint(client, mcp_u, method="GET", read_body=True, max_read_bytes=32768),
+            probe_http_endpoint(client, agent_u, method="GET", read_body=True, max_read_bytes=16384),
             probe_http_endpoint(client, verify_u, method="GET", read_body=True, max_read_bytes=16384),
             probe_http_endpoint(client, risk_u, method="GET", read_body=True, max_read_bytes=16384),
+            probe_http_endpoint(client, reg_u, method="GET", read_body=True, max_read_bytes=16384),
         )
+
+        h_meta: dict[str, Any] = {"role": "self_x402_health"}
+        try:
+            hd = json.loads(h_pr["body_bytes"].decode("utf-8", errors="ignore"))
+            if isinstance(hd, dict):
+                h_meta["version"] = hd.get("version")
+                h_meta["status"] = hd.get("status")
+                h_meta["uptime_seconds"] = hd.get("uptime_seconds")
+                fac = hd.get("facilitator") or {}
+                if isinstance(fac, dict):
+                    h_meta["facilitator_reachable"] = fac.get("reachable")
+        except Exception:
+            pass
+
+        m_meta: dict[str, Any] = {"role": "self_mcp_streamable_http", "rails": ["MCP Streamable-HTTP", "x402 USDC"]}
+        try:
+            md = json.loads(m_pr["body_bytes"].decode("utf-8", errors="ignore"))
+            if isinstance(md, dict):
+                m_meta["protocolVersion"] = md.get("protocolVersion")
+                m_meta["tool_count"] = len(md.get("tools") or [])
+                m_meta["version"] = (md.get("serverInfo") or {}).get("version")
+        except Exception:
+            pass
+
+        a_meta: dict[str, Any] = {"role": "self_a2a_card"}
+        try:
+            ad = json.loads(a_pr["body_bytes"].decode("utf-8", errors="ignore"))
+            if isinstance(ad, dict):
+                a_meta["protocolVersion"] = ad.get("protocolVersion")
+                a_meta["preferredTransport"] = ad.get("preferredTransport")
+                a_meta["version"] = ad.get("version")
+        except Exception:
+            pass
+
+        reg_meta: dict[str, Any] = {"role": "official_mcp_registry_listing"}
+        try:
+            rg = json.loads(reg_pr["body_bytes"].decode("utf-8", errors="ignore"))
+            if isinstance(rg, dict):
+                srv = rg.get("server") or {}
+                off = (rg.get("_meta") or {}).get("io.modelcontextprotocol.registry/official") or {}
+                reg_meta["version"] = srv.get("version")
+                reg_meta["registry_status"] = off.get("status")
+                rems = srv.get("remotes") or []
+                if rems and isinstance(rems[0], dict):
+                    reg_meta["remote_url"] = rems[0].get("url")
+        except Exception:
+            pass
+
         return [
+            {
+                "ecosystem": "hybrid_landmark",
+                "name": "neonlive-x402 /health",
+                "url": health_u,
+                "method": "GET",
+                "host": h_pr["host"],
+                "status_code": h_pr["status_code"],
+                "outcome": h_pr["outcome"],
+                "ttfb_ms": h_pr["ttfb_ms"],
+                "total_ms": h_pr["total_ms"],
+                "content_bytes": h_pr["content_bytes"],
+                "content_type": h_pr["content_type"],
+                "x402_header_present": h_pr["x402_header_present"],
+                "x402_payment_info": h_pr["x402_payment_info"],
+                "error": h_pr["error"],
+                "meta": h_meta,
+            },
+            {
+                "ecosystem": "hybrid_landmark",
+                "name": "neonlive-x402 /mcp",
+                "url": mcp_u,
+                "method": "GET",
+                "host": m_pr["host"],
+                "status_code": m_pr["status_code"],
+                "outcome": m_pr["outcome"],
+                "ttfb_ms": m_pr["ttfb_ms"],
+                "total_ms": m_pr["total_ms"],
+                "content_bytes": m_pr["content_bytes"],
+                "content_type": m_pr["content_type"],
+                "x402_header_present": m_pr["x402_header_present"],
+                "x402_payment_info": m_pr["x402_payment_info"],
+                "error": m_pr["error"],
+                "meta": m_meta,
+            },
+            {
+                "ecosystem": "hybrid_landmark",
+                "name": "neonlive-x402 /.well-known/agent.json",
+                "url": agent_u,
+                "method": "GET",
+                "host": a_pr["host"],
+                "status_code": a_pr["status_code"],
+                "outcome": a_pr["outcome"],
+                "ttfb_ms": a_pr["ttfb_ms"],
+                "total_ms": a_pr["total_ms"],
+                "content_bytes": a_pr["content_bytes"],
+                "content_type": a_pr["content_type"],
+                "x402_header_present": a_pr["x402_header_present"],
+                "x402_payment_info": a_pr["x402_payment_info"],
+                "error": a_pr["error"],
+                "meta": a_meta,
+            },
             {
                 "ecosystem": "hybrid_landmark",
                 "name": "neonlive-x402 /api/v1/verify-endpoint",
@@ -1246,6 +1412,23 @@ async def probe_hybrid_landmarks(client: httpx.AsyncClient) -> list[dict[str, An
                 "x402_payment_info": r_pr["x402_payment_info"],
                 "error": r_pr["error"],
                 "meta": {"role": "self_x402_api", "price_usd": "0.01", "rails": ["x402 v2 Base USDC", "x402 v2 Solana USDC"]},
+            },
+            {
+                "ecosystem": "hybrid_landmark",
+                "name": "Official MCP Registry: sh.surge.neonlive/agent-intelligence",
+                "url": reg_u,
+                "method": "GET",
+                "host": reg_pr["host"],
+                "status_code": reg_pr["status_code"],
+                "outcome": reg_pr["outcome"],
+                "ttfb_ms": reg_pr["ttfb_ms"],
+                "total_ms": reg_pr["total_ms"],
+                "content_bytes": reg_pr["content_bytes"],
+                "content_type": reg_pr["content_type"],
+                "x402_header_present": reg_pr["x402_header_present"],
+                "x402_payment_info": reg_pr["x402_payment_info"],
+                "error": reg_pr["error"],
+                "meta": reg_meta,
             },
         ]
 

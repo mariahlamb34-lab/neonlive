@@ -29,7 +29,7 @@ fi
 
 "$PYTHON" "$ATLAS_DIR/build_site.py" --db "$ATLAS_DIR/atlas.db" --out-dir "$SITE_DIR/atlas"
 
-for f in index.html atlas.json llms.txt report-2026-12-07.html report-2026-12-07.md; do
+for f in index.html atlas.json attestation.json llms.txt report-2026-12-07.html report-2026-12-07.md; do
   if [[ ! -s "$SITE_DIR/atlas/$f" ]]; then
     echo "ERROR: Missing or empty $SITE_DIR/atlas/$f" >&2
     exit 1
@@ -77,6 +77,7 @@ if [[ -d "$GHPAGES_DIR/.git" ]]; then
     cp -f \
       "$SITE_ATLAS/index.html" \
       "$SITE_ATLAS/atlas.json" \
+      "$SITE_ATLAS/attestation.json" \
       "$SITE_ATLAS/llms.txt" \
       "$SITE_ATLAS/report-2026-12-07.html" \
       "$SITE_ATLAS/report-2026-12-07.md" \

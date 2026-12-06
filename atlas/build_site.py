@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import attest as atlas_attest  # noqa: E402
 import db as atlas_db  # noqa: E402
 
 DEFAULT_OUT_DIR = Path("/home/octopus/workspace/presence/site/atlas")
@@ -391,11 +392,17 @@ def load_latest_snapshot(conn: Any) -> dict[str, Any]:
     if hy_probes:
         inv_ok = sum(1 for p in hy_probes if "invinoveritas" in (p.get("name") or "") and p.get("status_code") == 200)
         inv_tot = sum(1 for p in hy_probes if "invinoveritas" in (p.get("name") or ""))
+        ledger_probe = next((p for p in hy_probes if "/ledger" in (p.get("name") or "")), None)
+        ledger_cnt = ((ledger_probe or {}).get("meta") or {}).get("ledger_count")
+        ledger_note = f", /ledger={ledger_cnt} entries" if ledger_cnt is not None else ""
         neon_402 = sum(1 for p in hy_probes if "neonlive-x402" in (p.get("name") or "") and p.get("status_code") == 402)
-        neon_tot = sum(1 for p in hy_probes if "neonlive-x402" in (p.get("name") or ""))
+        neon_402_tot = sum(1 for p in hy_probes if "neonlive-x402" in (p.get("name") or "") and "/api/v1/" in (p.get("name") or ""))
+        neon_200 = sum(1 for p in hy_probes if "neonlive-x402" in (p.get("name") or "") and p.get("status_code") == 200)
+        neon_200_tot = sum(1 for p in hy_probes if "neonlive-x402" in (p.get("name") or "") and "/api/v1/" not in (p.get("name") or ""))
         findings.append(
-            f"Hybrid L402 + x402 v2 landmarks: invinoveritas MCP & server-card returned {inv_ok}/{inv_tot} HTTP 200 "
-            f"(Lightning L402 + Base USDC x402 + OAuth/Bearer); neonlive-x402 paid verification endpoints returned {neon_402}/{neon_tot} live HTTP 402."
+            f"Hybrid L402 + x402 v2 & proof landmarks: invinoveritas returned {inv_ok}/{inv_tot} HTTP 200 "
+            f"(MCP, server-card, x402.json, /verify-proof{ledger_note}); neonlive-x402 ({api_manifest.get('base_url')}) "
+            f"returned {neon_200}/{neon_200_tot} HTTP 200 on discovery (/health, /mcp, agent.json) and {neon_402}/{neon_402_tot} live HTTP 402."
         )
 
     if "agent_hubs" in summary:
@@ -526,11 +533,23 @@ def fmt_delta(d: Optional[float | int], suffix: str = "") -> str:
     return f"{d:+d}{suffix}"
 
 
-def render_llms_txt(snap: dict[str, Any]) -> str:
+VERIFY_ONE_LINER = (
+    "python3 -c \"import hashlib,json,urllib.request; "
+    "att=json.loads(urllib.request.urlopen('https://neonlive.surge.sh/atlas/attestation.json').read()); "
+    "raw=urllib.request.urlopen('https://neonlive.surge.sh/atlas/atlas.json').read(); "
+    "canon=json.dumps(att['commitment'],sort_keys=True,separators=(',',':'),ensure_ascii=False); "
+    "assert hashlib.sha256(raw).hexdigest()==att['commitment']['artifacts']['atlas.json']['sha256']; "
+    "assert hashlib.sha256(canon.encode()).hexdigest()==att['msg_sha256']; "
+    "print('OK run',att['run_id'],'pubkey',att['pubkey'],'sig',att['sig'][:24]+'...')\""
+)
+
+
+def render_llms_txt(snap: dict[str, Any], atlas_digest: Optional[dict[str, Any]] = None) -> str:
     run = snap["run"]
     s = snap["summary"]
     mr = snap["multi_run"]
     api = snap["programmatic_api"]
+    atlas_sha = (atlas_digest or {}).get("sha256") or "see attestation.json"
     lines = [
         "# M2M Atlas — Live Glass-Box Observatory of the Machine-to-Machine Web",
         "",
@@ -540,6 +559,8 @@ def render_llms_txt(snap: dict[str, Any]) -> str:
         "Empirical Report #001 (HTML): https://neonlive.surge.sh/atlas/report-2026-12-07.html",
         "Empirical Report #001 (Markdown): https://neonlive.surge.sh/atlas/report-2026-12-07.md",
         "JSON Snapshot: https://neonlive.surge.sh/atlas/atlas.json",
+        "Cryptographic Attestation (BIP-340 Schnorr): https://neonlive.surge.sh/atlas/attestation.json",
+        "Attestation Mirror (GitHub Pages): https://mariahlamb34-lab.github.io/atlas/attestation.json",
         "Root Presence: https://neonlive.surge.sh/",
         f"Latest Probe Run: #{run['run_id']} | Finished UTC: {run['finished_at_utc']} | Duration: {run['duration_ms']} ms | Status: {run['status']}",
         f"Multi-Run History: {mr['total_runs']} recorded runs ({mr['ok_runs']} status=ok, window={mr['window_hours']}h, {mr['first_run_utc']} .. {mr['latest_run_utc']})",
@@ -613,6 +634,14 @@ def render_llms_txt(snap: dict[str, Any]) -> str:
 
     lines.extend(
         [
+            "",
+            "## Cryptographic Run Attestation (BIP-340 Schnorr)",
+            "- Schema: `m2m-atlas.attestation.v1` (signed commitment + NIP-01 `kind=30078` Nostr event)",
+            "- Attestation JSON: https://neonlive.surge.sh/atlas/attestation.json (mirror: https://mariahlamb34-lab.github.io/atlas/attestation.json)",
+            "- Signer Pubkey (`hex`): `a9a7cb12d2486f829c714ba734aad2b1f74e110610811275a537899dafa6336b` (`npub14xnukykjfphc98r3fwnnf2kjk8m5uygxzzq3yad9x7yemtaxxd4su6x2dh`)",
+            f"- `atlas.json` SHA-256: `{atlas_sha}`",
+            f"- Quick digest verify: `{VERIFY_ONE_LINER}`",
+            "- Full BIP-340 Schnorr verification (pure stdlib): `python3 attest.py --verify-dir <dir>` (source: https://github.com/mariahlamb34-lab/neonlive/blob/main/atlas/attest.py)",
             "",
             "## Programmatic Verification API (`neonlive-x402`)",
             f"- Live Manifest: {api['manifest_url']} (mirror: {api['mirror_manifest_url']})",
@@ -1015,7 +1044,7 @@ def render_report_html(snap: dict[str, Any]) -> str:
 """
 
 
-def render_html(snap: dict[str, Any]) -> str:
+def render_html(snap: dict[str, Any], attestation_doc: Optional[dict[str, Any]] = None) -> str:
     safe_json = json.dumps(snap, ensure_ascii=False).replace("</", "<\\/")
     run = snap["run"]
     s = snap["summary"]
@@ -1024,6 +1053,14 @@ def render_html(snap: dict[str, Any]) -> str:
     deltas = mr["deltas"]
     series = mr["series"]
     api = snap["programmatic_api"]
+    att = attestation_doc or {}
+    att_commit = att.get("commitment") or {}
+    att_artifacts = att_commit.get("artifacts") or {}
+    att_atlas_sha = (att_artifacts.get("atlas.json") or {}).get("sha256") or "—"
+    att_pubkey = att.get("pubkey") or "a9a7cb12d2486f829c714ba734aad2b1f74e110610811275a537899dafa6336b"
+    att_msg_sha = att.get("msg_sha256") or "—"
+    att_sig = att.get("sig") or "—"
+    att_ev_id = (att.get("nostr_event") or {}).get("id") or "—"
 
     p_sum = s.get("payai", {})
     m_sum = s.get("mcp", {})
@@ -1439,6 +1476,7 @@ def render_html(snap: dict[str, Any]) -> str:
       </div>
       <div class="telemetry-group">
         <a href="./report-2026-12-07.html">Report #001</a>
+        <a href="./attestation.json">attestation.json</a>
         <a href="./atlas.json">atlas.json</a>
         <a href="./llms.txt">llms.txt</a>
         <a href="../">neonlive.surge.sh</a>
@@ -1557,6 +1595,37 @@ def render_html(snap: dict[str, Any]) -> str:
             <a href="https://mariahlamb34-lab.github.io/api-endpoint.json">GitHub Pages Mirror</a>
           </div>
         </div>
+      </div>
+    </section>
+
+    <section class="panel" style="background:var(--panel);">
+      <div class="panel-head">
+        <h2>Cryptographic Run Attestation // BIP-340 Schnorr (<code>m2m-atlas.attestation.v1</code>)</h2>
+        <span class="badge b-ok">SELF-VERIFIED #{run['run_id']}</span>
+      </div>
+      <div class="meta-strip" style="margin-bottom:8px;">
+        <div class="meta-box">
+          <h3>Signer Identity (NIP-05)</h3>
+          <div class="kv-row"><span>Identity</span><strong>neonlive@neonlive.surge.sh</strong></div>
+          <div class="kv-row"><span>Pubkey (hex)</span><strong style="word-break:break-all;">{html.escape(att_pubkey)}</strong></div>
+          <div class="kv-row"><span>Nostr Event (k=30078)</span><strong style="word-break:break-all;">{html.escape(att_ev_id[:24])}...</strong></div>
+        </div>
+        <div class="meta-box">
+          <h3>Signed Commitment</h3>
+          <div class="kv-row"><span>atlas.json SHA-256</span><strong style="word-break:break-all;">{html.escape(att_atlas_sha)}</strong></div>
+          <div class="kv-row"><span>msg_sha256</span><strong style="word-break:break-all;">{html.escape(att_msg_sha[:32])}...</strong></div>
+          <div class="kv-row"><span>BIP-340 sig</span><strong style="word-break:break-all;">{html.escape(att_sig[:32])}...</strong></div>
+        </div>
+        <div class="meta-box">
+          <h3>Proof Artifacts</h3>
+          <div class="kv-row"><span>Attestation (Surge)</span><strong><a href="./attestation.json">attestation.json</a></strong></div>
+          <div class="kv-row"><span>Mirror (GitHub Pages)</span><strong><a href="https://mariahlamb34-lab.github.io/atlas/attestation.json">github.io/.../attestation.json</a></strong></div>
+          <div class="kv-row"><span>Canonical Artifacts</span><strong>{len(att_artifacts)} hashed files</strong></div>
+        </div>
+      </div>
+      <div class="mono" style="font-size:11.5px;background:var(--panel-alt);border:1px solid var(--border);padding:8px 10px;overflow-x:auto;">
+        <strong>Verify live digests &amp; canonical commitment:</strong><br/>
+        <code>{html.escape(VERIFY_ONE_LINER)}</code>
       </div>
     </section>
 
@@ -2001,6 +2070,12 @@ def render_html(snap: dict[str, Any]) -> str:
         if (m.protocolVersion || m.protocol) notes.push(m.protocolVersion || m.protocol);
         if (m.tool_count) notes.push(`${{m.tool_count}} tools`);
         if (m.featured_tools) notes.push(`${{m.featured_tools}} featured`);
+        if (m.schema_version) notes.push(`schema v${{m.schema_version}}`);
+        if (m.ledger_count !== undefined && m.ledger_count !== null) notes.push(`${{m.ledger_count}} ledger entries`);
+        if (m.mechanism) notes.push(m.mechanism);
+        if (m.registry_status) notes.push(`registry=${{m.registry_status}}`);
+        if (m.preferredTransport) notes.push(m.preferredTransport);
+        if (m.facilitator_reachable !== undefined) notes.push(`facilitator=${{m.facilitator_reachable}}`);
         if (m.nostr_kind) notes.push(`Nostr kind=${{m.nostr_kind}}`);
         if (m.x402Version) notes.push(`x402 v${{m.x402Version}}`);
         if (m.price_usd) notes.push(`$${{m.price_usd}} USDC`);
@@ -2093,12 +2168,21 @@ def build(db_path: Path, out_dir: Path) -> None:
         conn.close()
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    (out_dir / "atlas.json").write_text(
+    atlas_json_path = out_dir / "atlas.json"
+    atlas_json_path.write_text(
         json.dumps(snap, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
     )
-    (out_dir / "llms.txt").write_text(render_llms_txt(snap), encoding="utf-8")
-    (out_dir / "index.html").write_text(render_html(snap), encoding="utf-8")
+    atlas_digest = atlas_attest.file_digest(atlas_json_path)
     (out_dir / "report-2026-12-07.md").write_text(render_report_md(snap), encoding="utf-8")
+    (out_dir / "llms.txt").write_text(render_llms_txt(snap, atlas_digest=atlas_digest), encoding="utf-8")
+
+    attestation_doc = atlas_attest.create_attestation(out_dir, snap)
+    (out_dir / "attestation.json").write_text(
+        json.dumps(attestation_doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
+    atlas_attest.verify_attestation_dir(out_dir, attestation_doc)
+
+    (out_dir / "index.html").write_text(render_html(snap, attestation_doc=attestation_doc), encoding="utf-8")
     (out_dir / "report-2026-12-07.html").write_text(render_report_html(snap), encoding="utf-8")
     print(
         json.dumps(
@@ -2106,9 +2190,12 @@ def build(db_path: Path, out_dir: Path) -> None:
                 "built_from_run_id": snap["run"]["run_id"],
                 "total_runs_in_db": snap["multi_run"]["total_runs"],
                 "out_dir": str(out_dir),
+                "attestation_msg_sha256": attestation_doc["msg_sha256"],
+                "atlas_json_sha256": atlas_digest["sha256"],
                 "files": [
                     "index.html",
                     "atlas.json",
+                    "attestation.json",
                     "llms.txt",
                     "report-2026-12-07.html",
                     "report-2026-12-07.md",
