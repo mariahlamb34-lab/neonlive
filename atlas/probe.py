@@ -35,7 +35,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import db as atlas_db  # noqa: E402
 
-USER_AGENT = "M2M-Atlas/1.0 (+https://neonlive.surge.sh/atlas/)"
+USER_AGENT = "M2M-Atlas/2.5 (+https://neonlive.surge.sh/atlas/)"
 
 NOSTR_RELAYS = [
     "wss://nos.lol",
@@ -1365,6 +1365,8 @@ async def probe_hybrid_landmarks(client: httpx.AsyncClient) -> list[dict[str, An
         rk_u = f"{base}/.well-known/receipt-key.json"
         mcp_u = f"{base}/mcp"
         agent_u = f"{base}/.well-known/agent.json"
+        preview_u = f"{base}/api/v1/preview"
+        preflight_u = f"{base}/api/v1/preflight?url=https%3A%2F%2Fneonlive.surge.sh%2Fapi-endpoint.json&wallet=0x97909C29c73F373DB97219b523137895E58bEBb9"
         risk_u = f"{base}/api/v1/token-risk?chain=base&address=0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"
         wallet_u = f"{base}/api/v1/wallet-intel?chain=base&address=0x97909C29c73F373DB97219b523137895E58bEBb9"
         audit_u = f"{base}/api/v1/audit-compaction"
@@ -1374,6 +1376,8 @@ async def probe_hybrid_landmarks(client: httpx.AsyncClient) -> list[dict[str, An
         wk_x402_json_u = f"{base}/.well-known/x402.json"
         trust_txt_u = f"{base}/.well-known/x402-trust.txt"
         trust_page_u = "https://x402-trust.com/provider/neonlive.appwrite.network"
+        settled_ep_u = "https://settled.tools/e/11090188"
+        settled_seller_u = "https://settled.tools/v1/seller-record?wallet=0x97909C29c73F373DB97219b523137895E58bEBb9"
         reg_u = "https://registry.modelcontextprotocol.io/v0.1/servers/sh.surge.neonlive%2Fagent-intelligence/versions/latest"
         reg_tv_u = "https://registry.modelcontextprotocol.io/v0.1/servers/sh.surge.neonlive%2Ftracevault/versions/latest"
         reg_pc_u = "https://registry.modelcontextprotocol.io/v0.1/servers/sh.surge.neonlive%2Fproofcron/versions/latest"
@@ -1383,6 +1387,8 @@ async def probe_hybrid_landmarks(client: httpx.AsyncClient) -> list[dict[str, An
             rk_pr,
             m_pr,
             a_pr,
+            pv_pr,
+            pf_pr,
             r_pr,
             w_pr,
             ac_post_pr,
@@ -1393,6 +1399,8 @@ async def probe_hybrid_landmarks(client: httpx.AsyncClient) -> list[dict[str, An
             wk_x402_json_pr,
             trust_txt_pr,
             trust_page_pr,
+            settled_ep_pr,
+            settled_seller_pr,
             reg_pr,
             reg_tv_pr,
             reg_pc_pr,
@@ -1401,6 +1409,8 @@ async def probe_hybrid_landmarks(client: httpx.AsyncClient) -> list[dict[str, An
             probe_http_endpoint(client, rk_u, method="GET", read_body=True, max_read_bytes=16384),
             probe_http_endpoint(client, mcp_u, method="GET", read_body=True, max_read_bytes=32768),
             probe_http_endpoint(client, agent_u, method="GET", read_body=True, max_read_bytes=16384),
+            probe_http_endpoint(client, preview_u, method="GET", read_body=True, max_read_bytes=32768),
+            probe_http_endpoint(client, preflight_u, method="GET", read_body=True, max_read_bytes=16384),
             probe_http_endpoint(client, risk_u, method="GET", read_body=True, max_read_bytes=16384),
             probe_http_endpoint(client, wallet_u, method="GET", read_body=True, max_read_bytes=16384),
             probe_http_endpoint(
@@ -1418,6 +1428,8 @@ async def probe_hybrid_landmarks(client: httpx.AsyncClient) -> list[dict[str, An
             probe_http_endpoint(client, wk_x402_json_u, method="GET", read_body=True, max_read_bytes=32768),
             probe_http_endpoint(client, trust_txt_u, method="GET", read_body=True, max_read_bytes=8192),
             probe_http_endpoint(client, trust_page_u, method="GET", read_body=True, max_read_bytes=196608),
+            probe_http_endpoint(client, settled_ep_u, method="GET", read_body=True, max_read_bytes=65536),
+            probe_http_endpoint(client, settled_seller_u, method="GET", read_body=True, max_read_bytes=16384),
             probe_http_endpoint(client, reg_u, method="GET", read_body=True, max_read_bytes=16384),
             probe_http_endpoint(client, reg_tv_u, method="GET", read_body=True, max_read_bytes=16384),
             probe_http_endpoint(client, reg_pc_u, method="GET", read_body=True, max_read_bytes=16384),
@@ -1579,6 +1591,63 @@ async def probe_hybrid_landmarks(client: httpx.AsyncClient) -> list[dict[str, An
             "listed_endpoints": int(ep_cnt_m.group(1)) if ep_cnt_m else None,
         }
 
+        pv_meta: dict[str, Any] = {
+            "role": "self_x402_preview",
+            "rails": ["Free Sample Preview ($0.00)", "Ed25519 Receipt Verification"],
+        }
+        try:
+            pvd = json.loads(pv_pr["body_bytes"].decode("utf-8", errors="ignore"))
+            if isinstance(pvd, dict):
+                pv_meta["sample"] = bool(pvd.get("sample") is True)
+                pv_meta["has_sample"] = bool(pvd.get("has_sample") is True)
+                pv_meta["version"] = pvd.get("version")
+                previews = pvd.get("previews") if isinstance(pvd.get("previews"), list) else []
+                pv_meta["previews_count"] = len(previews)
+                pv_ok, pv_err, pv_rcpt = verify_neonlive_receipt(pvd, "GET /api/v1/preview", rk_json)
+                pv_meta["receipt_verified"] = pv_ok
+                if pv_rcpt.get("receipt_key_id"):
+                    pv_meta["receipt_key_id"] = pv_rcpt.get("receipt_key_id")
+                if pv_err:
+                    pv_meta["receipt_error"] = pv_err
+        except Exception as exc:
+            pv_meta["parse_error"] = f"{type(exc).__name__}: {str(exc)[:120]}"
+
+        settled_html = settled_ep_pr["body_bytes"].decode("utf-8", errors="ignore")
+        grade_m = re.search(r'aria-label="Grade\s+([A-F][+-]?)"', settled_html, re.I)
+        s_score_m = re.search(r"quality\s+(\d+(?:\.\d+)?)/100", settled_html, re.I)
+        tx_m = re.search(r"https://basescan\.org/tx/(0x[0-9a-fA-F]{64})", settled_html, re.I)
+        delivery_verified = bool(
+            settled_ep_pr["status_code"] == 200
+            and re.search(r"\bdelivered\b", settled_html, re.I)
+            and re.search(r"verified by purchase|on Basescan", settled_html, re.I)
+        )
+        settled_seller_json: dict[str, Any] = {}
+        if settled_seller_pr["status_code"] == 200:
+            try:
+                sj = json.loads(settled_seller_pr["body_bytes"].decode("utf-8", errors="ignore"))
+                if isinstance(sj, dict):
+                    settled_seller_json = sj
+            except Exception:
+                pass
+        s_ep_counts = settled_seller_json.get("endpoints") if isinstance(settled_seller_json.get("endpoints"), dict) else {}
+        s_payable = settled_seller_json.get("payable") if isinstance(settled_seller_json.get("payable"), dict) else {}
+        s_purch = settled_seller_json.get("purchases") if isinstance(settled_seller_json.get("purchases"), dict) else {}
+        settled_meta: dict[str, Any] = {
+            "role": "settled_tools_delivery_audit",
+            "rails": ["settled.tools Grade + Base Tx Audit"],
+            "grade": grade_m.group(1).upper() if grade_m else None,
+            "score": int(float(s_score_m.group(1))) if s_score_m else None,
+            "delivery_verified": delivery_verified,
+            "base_tx": tx_m.group(1) if tx_m else None,
+            "endpoint_page": settled_ep_u,
+            "seller_page": settled_seller_json.get("page") or "https://settled.tools/s/0x97909c29c73f373db97219b523137895e58bebb9",
+            "seller_record_status": settled_seller_pr["status_code"],
+            "live_endpoints": s_ep_counts.get("live"),
+            "payable_now": s_ep_counts.get("payable_now"),
+            "payable_pct": s_payable.get("pct"),
+            "purchases_delivered": s_purch.get("delivered"),
+        }
+
         def _paid_row(name: str, url: str, method: str, pr: dict[str, Any], price_usd: str, extra_meta: Optional[dict[str, Any]] = None) -> dict[str, Any]:
             xinfo = pr.get("x402_payment_info") or {}
             accepts_cnt = xinfo.get("accepts_count") or xinfo.get("body_accepts_count")
@@ -1681,6 +1750,24 @@ async def probe_hybrid_landmarks(client: httpx.AsyncClient) -> list[dict[str, An
                 "error": a_pr["error"],
                 "meta": a_meta,
             },
+            {
+                "ecosystem": "hybrid_landmark",
+                "name": "neonlive-x402 /api/v1/preview",
+                "url": preview_u,
+                "method": "GET",
+                "host": pv_pr["host"],
+                "status_code": pv_pr["status_code"],
+                "outcome": pv_pr["outcome"],
+                "ttfb_ms": pv_pr["ttfb_ms"],
+                "total_ms": pv_pr["total_ms"],
+                "content_bytes": pv_pr["content_bytes"],
+                "content_type": pv_pr["content_type"],
+                "x402_header_present": pv_pr["x402_header_present"],
+                "x402_payment_info": pv_pr["x402_payment_info"],
+                "error": pv_pr["error"],
+                "meta": pv_meta,
+            },
+            _paid_row("neonlive-x402 /api/v1/preflight", preflight_u, "GET", pf_pr, "0.003"),
             _paid_row("neonlive-x402 /api/v1/token-risk", risk_u, "GET", r_pr, "0.01"),
             _paid_row("neonlive-x402 /api/v1/wallet-intel", wallet_u, "GET", w_pr, "0.005"),
             _paid_row(
@@ -1743,6 +1830,23 @@ async def probe_hybrid_landmarks(client: httpx.AsyncClient) -> list[dict[str, An
                 "x402_payment_info": trust_page_pr["x402_payment_info"],
                 "error": trust_page_pr["error"],
                 "meta": trust_page_meta,
+            },
+            {
+                "ecosystem": "hybrid_landmark",
+                "name": "settled.tools/e/11090188 (Grade A Audit)",
+                "url": settled_ep_u,
+                "method": "GET",
+                "host": settled_ep_pr["host"],
+                "status_code": settled_ep_pr["status_code"],
+                "outcome": settled_ep_pr["outcome"],
+                "ttfb_ms": settled_ep_pr["ttfb_ms"],
+                "total_ms": settled_ep_pr["total_ms"],
+                "content_bytes": settled_ep_pr["content_bytes"],
+                "content_type": settled_ep_pr["content_type"],
+                "x402_header_present": settled_ep_pr["x402_header_present"],
+                "x402_payment_info": settled_ep_pr["x402_payment_info"],
+                "error": settled_ep_pr["error"],
+                "meta": settled_meta,
             },
             {
                 "ecosystem": "hybrid_landmark",
@@ -2095,9 +2199,11 @@ async def run_probe(db_path: Path) -> int:
         hy_sum = summarize_probes(hybrid_res)
         neon_health = next((r for r in hybrid_res if r.get("name") == "neonlive-x402 /health"), None)
         neon_mcp = next((r for r in hybrid_res if r.get("name") == "neonlive-x402 /mcp"), None)
+        neon_preview = next((r for r in hybrid_res if r.get("name") == "neonlive-x402 /api/v1/preview"), None)
         neon_wk_x402 = next((r for r in hybrid_res if r.get("name") == "neonlive-x402 /.well-known/x402"), None)
         neon_trust_txt = next((r for r in hybrid_res if r.get("name") == "neonlive-x402 /.well-known/x402-trust.txt"), None)
         neon_trust_page = next((r for r in hybrid_res if r.get("name") == "x402-trust.com/provider/neonlive.appwrite.network"), None)
+        neon_settled = next((r for r in hybrid_res if (r.get("meta") or {}).get("role") == "settled_tools_delivery_audit"), None)
         neon_reg = next(
             (r for r in hybrid_res if "sh.surge.neonlive/agent-intelligence" in (r.get("name") or "")),
             None,
@@ -2109,9 +2215,11 @@ async def run_probe(db_path: Path) -> int:
         neon_paid = [r for r in hybrid_res if (r.get("meta") or {}).get("role") == "self_x402_api"]
         nh_meta = (neon_health or {}).get("meta") or {}
         nm_meta = (neon_mcp or {}).get("meta") or {}
+        npv_meta = (neon_preview or {}).get("meta") or {}
         nwx_meta = (neon_wk_x402 or {}).get("meta") or {}
         ntt_meta = (neon_trust_txt or {}).get("meta") or {}
         ntp_meta = (neon_trust_page or {}).get("meta") or {}
+        nst_meta = (neon_settled or {}).get("meta") or {}
         nr_meta = (neon_reg or {}).get("meta") or {}
         reg_servers = [
             {
@@ -2157,6 +2265,19 @@ async def run_probe(db_path: Path) -> int:
             "x402_trust_score": ntp_meta.get("trust_score"),
             "x402_trust_uptime_pct": ntp_meta.get("uptime_30d_pct"),
             "x402_trust_url": "https://x402-trust.com/provider/neonlive.appwrite.network",
+            "preview_status": (neon_preview or {}).get("status_code"),
+            "preview_sample": bool(npv_meta.get("sample")),
+            "preview_previews_count": npv_meta.get("previews_count"),
+            "preview_receipt_verified": bool(npv_meta.get("receipt_verified")),
+            "settled_tools_status": (neon_settled or {}).get("status_code"),
+            "settled_tools_grade": nst_meta.get("grade"),
+            "settled_tools_score": nst_meta.get("score"),
+            "settled_tools_delivery_verified": bool(nst_meta.get("delivery_verified")),
+            "settled_tools_tx": nst_meta.get("base_tx"),
+            "settled_tools_url": nst_meta.get("endpoint_page") or "https://settled.tools/e/11090188",
+            "settled_tools_seller_page": nst_meta.get("seller_page") or "https://settled.tools/s/0x97909c29c73f373db97219b523137895e58bebb9",
+            "settled_tools_live_endpoints": nst_meta.get("live_endpoints"),
+            "settled_tools_payable_pct": nst_meta.get("payable_pct"),
         }
         summary["neonlive_x402"] = neon_summary
         summary["hybrid_landmarks"] = {
@@ -2172,6 +2293,12 @@ async def run_probe(db_path: Path) -> int:
             "neonlive_mcp_registry_ok_count": neon_summary["mcp_registry_ok_count"],
             "neonlive_well_known_x402_parity": neon_summary["well_known_x402_parity"],
             "neonlive_x402_trust_verified": neon_summary["x402_trust_verified"],
+            "neonlive_preview_status": neon_summary["preview_status"],
+            "neonlive_preview_sample": neon_summary["preview_sample"],
+            "neonlive_settled_grade": neon_summary["settled_tools_grade"],
+            "neonlive_settled_score": neon_summary["settled_tools_score"],
+            "neonlive_settled_delivery_verified": neon_summary["settled_tools_delivery_verified"],
+            "neonlive_settled_tx": neon_summary["settled_tools_tx"],
         }
 
     if isinstance(free_res, Exception):

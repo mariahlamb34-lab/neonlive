@@ -230,6 +230,12 @@ def build_summary_metrics(snap: dict[str, Any]) -> dict[str, Any]:
         "hybrid_landmarks_count": (s.get("hybrid_landmarks") or {}).get("total"),
         "free_mcp_a2a_landmarks_count": (s.get("free_mcp_a2a_landmarks") or {}).get("total"),
         "neonlive_x402_trust_verified": (s.get("hybrid_landmarks") or {}).get("neonlive_x402_trust_verified"),
+        "neonlive_api_version": (s.get("hybrid_landmarks") or {}).get("neonlive_api_version"),
+        "neonlive_routes_count": (s.get("hybrid_landmarks") or {}).get("neonlive_routes_count"),
+        "neonlive_preview_sample": (s.get("hybrid_landmarks") or {}).get("neonlive_preview_sample"),
+        "neonlive_settled_grade": (s.get("hybrid_landmarks") or {}).get("neonlive_settled_grade"),
+        "neonlive_settled_score": (s.get("hybrid_landmarks") or {}).get("neonlive_settled_score"),
+        "neonlive_settled_delivery_verified": (s.get("hybrid_landmarks") or {}).get("neonlive_settled_delivery_verified"),
         "agent_hubs_count": (s.get("agent_hubs") or {}).get("total"),
     }
 

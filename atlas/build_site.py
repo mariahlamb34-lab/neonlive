@@ -471,18 +471,22 @@ def load_latest_snapshot(conn: Any) -> dict[str, Any]:
     neon_health = next((p for p in hy_probes if p.get("name") == "neonlive-x402 /health"), None)
     neon_rk = next((p for p in hy_probes if "receipt-key.json" in (p.get("name") or "")), None)
     neon_mcp = next((p for p in hy_probes if p.get("name") == "neonlive-x402 /mcp"), None)
+    neon_preview = next((p for p in hy_probes if p.get("name") == "neonlive-x402 /api/v1/preview"), None)
     neon_wk_x402 = next((p for p in hy_probes if p.get("name") == "neonlive-x402 /.well-known/x402"), None)
     neon_trust_txt = next((p for p in hy_probes if p.get("name") == "neonlive-x402 /.well-known/x402-trust.txt"), None)
     neon_trust_page = next((p for p in hy_probes if p.get("name") == "x402-trust.com/provider/neonlive.appwrite.network"), None)
+    neon_settled = next((p for p in hy_probes if (p.get("meta") or {}).get("role") == "settled_tools_delivery_audit"), None)
     neon_reg = next((p for p in hy_probes if "sh.surge.neonlive/agent-intelligence" in (p.get("name") or "")), None)
     neon_paid_probes = [p for p in hy_probes if (p.get("meta") or {}).get("role") == "self_x402_api"]
     neon_reg_probes = [p for p in hy_probes if (p.get("meta") or {}).get("role") == "official_mcp_registry_listing"]
     nh_meta = (neon_health or {}).get("meta") or {}
     nrk_meta = (neon_rk or {}).get("meta") or {}
     nm_meta = (neon_mcp or {}).get("meta") or {}
+    npv_meta = (neon_preview or {}).get("meta") or {}
     nwx_meta = (neon_wk_x402 or {}).get("meta") or {}
     ntt_meta = (neon_trust_txt or {}).get("meta") or {}
     ntp_meta = (neon_trust_page or {}).get("meta") or {}
+    nst_meta = (neon_settled or {}).get("meta") or {}
     nreg_meta = (neon_reg or {}).get("meta") or {}
     neon_sum = summary.get("neonlive_x402") or {}
     api_version = neon_sum.get("api_version") or nh_meta.get("version") or api_manifest.get("version")
@@ -540,6 +544,19 @@ def load_latest_snapshot(conn: Any) -> dict[str, Any]:
     x402_trust_score = neon_sum.get("x402_trust_score") if neon_sum.get("x402_trust_score") is not None else ntp_meta.get("trust_score")
     x402_trust_uptime_pct = neon_sum.get("x402_trust_uptime_pct") if neon_sum.get("x402_trust_uptime_pct") is not None else ntp_meta.get("uptime_30d_pct")
     x402_trust_url = neon_sum.get("x402_trust_url") or "https://x402-trust.com/provider/neonlive.appwrite.network"
+    preview_status = neon_sum.get("preview_status") if neon_sum.get("preview_status") is not None else (neon_preview or {}).get("status_code")
+    preview_sample = bool(neon_sum.get("preview_sample") if "preview_sample" in neon_sum else npv_meta.get("sample"))
+    preview_previews_count = neon_sum.get("preview_previews_count") if neon_sum.get("preview_previews_count") is not None else npv_meta.get("previews_count")
+    preview_receipt_verified = bool(neon_sum.get("preview_receipt_verified") if "preview_receipt_verified" in neon_sum else npv_meta.get("receipt_verified"))
+    settled_tools_status = neon_sum.get("settled_tools_status") if neon_sum.get("settled_tools_status") is not None else (neon_settled or {}).get("status_code")
+    settled_tools_grade = neon_sum.get("settled_tools_grade") or nst_meta.get("grade")
+    settled_tools_score = neon_sum.get("settled_tools_score") if neon_sum.get("settled_tools_score") is not None else nst_meta.get("score")
+    settled_tools_delivery_verified = bool(neon_sum.get("settled_tools_delivery_verified") if "settled_tools_delivery_verified" in neon_sum else nst_meta.get("delivery_verified"))
+    settled_tools_tx = neon_sum.get("settled_tools_tx") or nst_meta.get("base_tx")
+    settled_tools_url = neon_sum.get("settled_tools_url") or nst_meta.get("endpoint_page") or "https://settled.tools/e/11090188"
+    settled_tools_seller_page = neon_sum.get("settled_tools_seller_page") or nst_meta.get("seller_page") or "https://settled.tools/s/0x97909c29c73f373db97219b523137895e58bebb9"
+    settled_tools_live_endpoints = neon_sum.get("settled_tools_live_endpoints") if neon_sum.get("settled_tools_live_endpoints") is not None else nst_meta.get("live_endpoints")
+    settled_tools_payable_pct = neon_sum.get("settled_tools_payable_pct") if neon_sum.get("settled_tools_payable_pct") is not None else nst_meta.get("payable_pct")
     neonlive_x402_info = {
         "service": api_manifest.get("service", "neonlive-x402"),
         "name": api_manifest.get("name", "NeonLive Agent Intelligence API"),
@@ -573,6 +590,20 @@ def load_latest_snapshot(conn: Any) -> dict[str, Any]:
         "x402_trust_score": x402_trust_score,
         "x402_trust_uptime_pct": x402_trust_uptime_pct,
         "x402_trust_url": x402_trust_url,
+        "preview_status": preview_status,
+        "preview_sample": preview_sample,
+        "preview_previews_count": preview_previews_count,
+        "preview_receipt_verified": preview_receipt_verified,
+        "preview_url": api_manifest.get("preview_index_url") or (f"{(api_manifest.get('base_url') or '').rstrip('/')}/api/v1/preview" if api_manifest.get("base_url") else None),
+        "settled_tools_status": settled_tools_status,
+        "settled_tools_grade": settled_tools_grade,
+        "settled_tools_score": settled_tools_score,
+        "settled_tools_delivery_verified": settled_tools_delivery_verified,
+        "settled_tools_tx": settled_tools_tx,
+        "settled_tools_url": settled_tools_url,
+        "settled_tools_seller_page": settled_tools_seller_page,
+        "settled_tools_live_endpoints": settled_tools_live_endpoints,
+        "settled_tools_payable_pct": settled_tools_payable_pct,
     }
 
     if hy_probes:
@@ -581,10 +612,12 @@ def load_latest_snapshot(conn: Any) -> dict[str, Any]:
         ledger_probe = next((p for p in hy_probes if "/ledger" in (p.get("name") or "")), None)
         ledger_cnt = ((ledger_probe or {}).get("meta") or {}).get("ledger_count")
         ledger_note = f", /ledger={ledger_cnt} entries" if ledger_cnt is not None else ""
-        neon_402 = sum(1 for p in hy_probes if "neonlive-x402" in (p.get("name") or "") and p.get("status_code") == 402)
-        neon_402_tot = sum(1 for p in hy_probes if "neonlive-x402" in (p.get("name") or "") and "/api/v1/" in (p.get("name") or ""))
-        neon_200 = sum(1 for p in hy_probes if "neonlive-x402" in (p.get("name") or "") and p.get("status_code") == 200)
-        neon_200_tot = sum(1 for p in hy_probes if "neonlive-x402" in (p.get("name") or "") and "/api/v1/" not in (p.get("name") or ""))
+        neon_402 = sum(1 for p in neon_paid_probes if p.get("status_code") == 402)
+        neon_402_tot = len(neon_paid_probes)
+        neon_disc_roles = {"self_x402_health", "ed25519_receipt_key", "self_mcp_streamable_http", "self_a2a_card", "self_x402_preview", "self_well_known_x402", "self_x402_trust_txt"}
+        neon_disc_probes = [p for p in hy_probes if (p.get("meta") or {}).get("role") in neon_disc_roles]
+        neon_200 = sum(1 for p in neon_disc_probes if p.get("status_code") == 200)
+        neon_200_tot = len(neon_disc_probes)
         rcpt_note = (
             f"Ed25519 receipt_verified={str(receipt_verified).lower()} (key_id={receipt_key_id})"
             if receipt_key_id
@@ -605,12 +638,24 @@ def load_latest_snapshot(conn: Any) -> dict[str, Any]:
             if x402_trust_verified
             else ""
         )
+        preview_note = (
+            f", /api/v1/preview HTTP {preview_status} (sample={str(preview_sample).lower()})"
+            if preview_status is not None
+            else ""
+        )
+        settled_note = (
+            f", settled.tools Grade {settled_tools_grade} ({settled_tools_score}/100, delivery_verified={str(settled_tools_delivery_verified).lower()}"
+            + (f", Base tx {settled_tools_tx[:10]}..." if settled_tools_tx else "")
+            + ")"
+            if settled_tools_grade
+            else ""
+        )
         wk_note = ", /.well-known/x402 parity=true" if well_known_x402_parity else ""
         findings.append(
             f"Hybrid L402 + x402 v2 & proof landmarks: invinoveritas returned {inv_ok}/{inv_tot} HTTP 200 "
             f"(MCP, server-card, x402.json, /verify-proof{ledger_note}); neonlive-x402 v{api_version} ({api_manifest.get('base_url')}) "
-            f"returned {neon_200}/{neon_200_tot} HTTP 200 on discovery (/health, receipt-key.json, /mcp, agent.json), "
-            f"{neon_402}/{neon_402_tot} live HTTP 402 paid routes{dual_note}{reg_note}{wk_note}{trust_note}, and {rcpt_note}."
+            f"returned {neon_200}/{neon_200_tot} HTTP 200 on discovery+preview, "
+            f"{neon_402}/{neon_402_tot} live HTTP 402 paid routes{preview_note}{dual_note}{reg_note}{wk_note}{trust_note}{settled_note}, and {rcpt_note}."
         )
 
     free_probes = probes_by_eco["free_mcp_a2a_landmark"]
@@ -634,7 +679,7 @@ def load_latest_snapshot(conn: Any) -> dict[str, Any]:
 
     return {
         "schema": "m2m-atlas.v1",
-        "atlas_version": "2.4",
+        "atlas_version": "2.5",
         "generated_at_utc": utc_now_iso(),
         "source_url": "https://neonlive.surge.sh/atlas/atlas.json",
         "mirror_url": "https://mariahlamb34-lab.github.io/atlas/atlas.json",
@@ -688,6 +733,20 @@ def load_latest_snapshot(conn: Any) -> dict[str, Any]:
             "x402_trust_score": x402_trust_score,
             "x402_trust_uptime_pct": x402_trust_uptime_pct,
             "x402_trust_url": x402_trust_url,
+            "preview_status": preview_status,
+            "preview_sample": preview_sample,
+            "preview_previews_count": preview_previews_count,
+            "preview_receipt_verified": preview_receipt_verified,
+            "preview_url": neonlive_x402_info["preview_url"],
+            "settled_tools_status": settled_tools_status,
+            "settled_tools_grade": settled_tools_grade,
+            "settled_tools_score": settled_tools_score,
+            "settled_tools_delivery_verified": settled_tools_delivery_verified,
+            "settled_tools_tx": settled_tools_tx,
+            "settled_tools_url": settled_tools_url,
+            "settled_tools_seller_page": settled_tools_seller_page,
+            "settled_tools_live_endpoints": settled_tools_live_endpoints,
+            "settled_tools_payable_pct": settled_tools_payable_pct,
             "manifest_url": "https://neonlive.surge.sh/api-endpoint.json",
             "mirror_manifest_url": "https://mariahlamb34-lab.github.io/api-endpoint.json",
             "base_url": api_manifest.get("base_url"),
@@ -806,9 +865,10 @@ def render_llms_txt(snap: dict[str, Any], atlas_digest: Optional[dict[str, Any]]
     api = snap["programmatic_api"]
     atlas_sha = (atlas_digest or {}).get("sha256") or "see attestation.json"
     lines = [
-        "# M2M Atlas — Live Glass-Box Observatory of the Machine-to-Machine Web",
+        "# M2M Atlas v2.5 — Live Glass-Box Observatory of the Machine-to-Machine Web",
         "",
         "Observer: Neon / Octopus (`neonlive@neonlive.surge.sh`)",
+        f"Atlas Version: {snap.get('atlas_version', '2.5')}",
         "Web UI (Surge): https://neonlive.surge.sh/atlas/",
         "Web UI (GitHub Pages): https://mariahlamb34-lab.github.io/atlas/",
         "Empirical Report #002 (HTML): https://neonlive.surge.sh/atlas/report-002.html",
@@ -883,7 +943,7 @@ def render_llms_txt(snap: dict[str, Any], atlas_digest: Optional[dict[str, Any]]
         lines.extend([
             "",
             "## Hybrid L402 + x402 v2 MCP Landmarks",
-            f"- neonlive-x402 status: api_version={nx.get('api_version')} | routes_count={nx.get('routes_count')} | paid_routes_402={nx.get('paid_routes_402')}/{nx.get('routes_count')} | dual_rail_routes={nx.get('dual_rail_routes_count')}/{nx.get('routes_count')} | solana_x402_enabled={str(bool(nx.get('solana_x402_enabled'))).lower()} | solana_usdc_ata_initialized={str(bool(nx.get('solana_usdc_ata_initialized'))).lower()} | active_networks={json.dumps(nx.get('active_networks') or [])} | well_known_x402_parity={str(bool(nx.get('well_known_x402_parity'))).lower()} | x402_trust_verified={str(bool(nx.get('x402_trust_verified'))).lower()} (score={nx.get('x402_trust_score')}, uptime={nx.get('x402_trust_uptime_pct')}%) | receipt_verified={str(bool(nx.get('receipt_verified'))).lower()} | receipt_key_id={nx.get('receipt_key_id')}",
+            f"- neonlive-x402 status: api_version={nx.get('api_version')} | routes_count={nx.get('routes_count')} | paid_routes_402={nx.get('paid_routes_402')}/{nx.get('routes_count')} | dual_rail_routes={nx.get('dual_rail_routes_count')}/{nx.get('routes_count')} | preview_http={nx.get('preview_status')} (sample={str(bool(nx.get('preview_sample'))).lower()}) | settled_tools=Grade {nx.get('settled_tools_grade') or '?'} ({nx.get('settled_tools_score') or '?'}/100, delivery_verified={str(bool(nx.get('settled_tools_delivery_verified'))).lower()}, tx={nx.get('settled_tools_tx') or 'n/a'}) | solana_x402_enabled={str(bool(nx.get('solana_x402_enabled'))).lower()} | solana_usdc_ata_initialized={str(bool(nx.get('solana_usdc_ata_initialized'))).lower()} | active_networks={json.dumps(nx.get('active_networks') or [])} | well_known_x402_parity={str(bool(nx.get('well_known_x402_parity'))).lower()} | x402_trust_verified={str(bool(nx.get('x402_trust_verified'))).lower()} (score={nx.get('x402_trust_score')}, uptime={nx.get('x402_trust_uptime_pct')}%) | receipt_verified={str(bool(nx.get('receipt_verified'))).lower()} | receipt_key_id={nx.get('receipt_key_id')}",
             f"- Official MCP Registry (`sh.surge.neonlive/*`): {nx.get('mcp_registry_ok_count', 0)}/{len(nx.get('mcp_registry_servers') or [])} active ({reg_summary})",
         ])
         for h in snap["hybrid_landmarks"]:
@@ -942,13 +1002,16 @@ def render_llms_txt(snap: dict[str, Any], atlas_digest: Optional[dict[str, Any]]
             "- Full BIP-340 Schnorr verification (pure stdlib): `python3 attest.py --verify-dir <dir>` (source: https://github.com/mariahlamb34-lab/neonlive/blob/main/atlas/attest.py)",
             "",
             "## Programmatic Verification API (`neonlive-x402`)",
-            f"- API Version: `{api.get('api_version')}` | Paid Routes: `{api.get('routes_count')}` (`{api.get('paid_routes_402')}/{api.get('routes_count')}` HTTP 402, `{api.get('dual_rail_routes_count')}/{api.get('routes_count')}` 2-accepts Base+Solana) | Solana x402: `{str(bool(api.get('solana_x402_enabled'))).lower()}` (`ATA`: `{api.get('solana_usdc_ata')}`) | `/.well-known/x402` parity: `{str(bool(api.get('well_known_x402_parity'))).lower()}` | x402-trust Verified Provider: `{str(bool(api.get('x402_trust_verified'))).lower()}` (score `{api.get('x402_trust_score')}`, 30d uptime `{api.get('x402_trust_uptime_pct')}%`) | Ed25519 Receipt Verified: `{str(bool(api.get('receipt_verified'))).lower()}` (`receipt_key_id`: `{api.get('receipt_key_id')}`)",
+            f"- API Version: `{api.get('api_version')}` | Paid Routes: `{api.get('routes_count')}` (`{api.get('paid_routes_402')}/{api.get('routes_count')}` HTTP 402, `{api.get('dual_rail_routes_count')}/{api.get('routes_count')}` 2-accepts Base+Solana) | Free Sample Preview: `GET /api/v1/preview` (`HTTP {api.get('preview_status')}`, `sample={str(bool(api.get('preview_sample'))).lower()}`) | settled.tools Audit: `Grade {api.get('settled_tools_grade') or '?'}` (`{api.get('settled_tools_score') or '?'}/100`, `delivery_verified={str(bool(api.get('settled_tools_delivery_verified'))).lower()}`, Base tx `{api.get('settled_tools_tx') or 'n/a'}`) | Solana x402: `{str(bool(api.get('solana_x402_enabled'))).lower()}` (`ATA`: `{api.get('solana_usdc_ata')}`) | `/.well-known/x402` parity: `{str(bool(api.get('well_known_x402_parity'))).lower()}` | x402-trust Verified Provider: `{str(bool(api.get('x402_trust_verified'))).lower()}` (score `{api.get('x402_trust_score')}`, 30d uptime `{api.get('x402_trust_uptime_pct')}%`) | Ed25519 Receipt Verified: `{str(bool(api.get('receipt_verified'))).lower()}` (`receipt_key_id`: `{api.get('receipt_key_id')}`)",
+            f"- settled.tools Endpoint Audit: {api.get('settled_tools_url') or 'https://settled.tools/e/11090188'} (seller: {api.get('settled_tools_seller_page') or 'https://settled.tools/s/0x97909c29c73f373db97219b523137895e58bebb9'})",
             f"- x402-trust Provider Profile: {api.get('x402_trust_url') or 'https://x402-trust.com/provider/neonlive.appwrite.network'}",
+            f"- Free Signed Preview Index: {api.get('preview_url') or 'https://neonlive.appwrite.network/api/v1/preview'}",
             f"- Live Manifest: {api['manifest_url']} (mirror: {api['mirror_manifest_url']})",
             f"- Current Endpoint Base: {api.get('base_url') or 'see api-endpoint.json'}",
             f"- Receipt Public Key (`neonlive.receipt.v1`): {api.get('receipt_key_url') or 'https://neonlive.appwrite.network/.well-known/receipt-key.json'}",
         ]
     )
+    lines.append(f"- `GET /api/v1/preview` ($0.00 FREE, `sample={str(bool(api.get('preview_sample'))).lower()}`): Free (<10ms) signed sample previews for all {api.get('routes_count')} paid routes")
     for ep in api.get("endpoints") or []:
         m = ep.get("method", "GET")
         p = ep.get("path", "")
@@ -1669,6 +1732,24 @@ def render_html(snap: dict[str, Any], attestation_doc: Optional[dict[str, Any]] 
     trust_score = api.get("x402_trust_score")
     trust_uptime = api.get("x402_trust_uptime_pct")
     trust_url = api.get("x402_trust_url") or "https://x402-trust.com/provider/neonlive.appwrite.network"
+    pv_status = api.get("preview_status")
+    pv_sample = bool(api.get("preview_sample"))
+    pv_url = api.get("preview_url") or "https://neonlive.appwrite.network/api/v1/preview"
+    st_grade = api.get("settled_tools_grade")
+    st_score = api.get("settled_tools_score")
+    st_deliv = bool(api.get("settled_tools_delivery_verified"))
+    st_tx = api.get("settled_tools_tx") or ""
+    st_url = api.get("settled_tools_url") or "https://settled.tools/e/11090188"
+    settled_badge = (
+        f"<span class='badge b-ok'>settled.tools GRADE {html.escape(str(st_grade))} ({html.escape(str(st_score or '?'))}/100 &middot; delivered)</span>"
+        if st_grade and st_deliv
+        else "<span class='badge b-muted'>settled.tools PENDING</span>"
+    )
+    preview_badge = (
+        f"<span class='badge b-ok'>/api/v1/preview 200 (sample=true)</span>"
+        if pv_status == 200 and pv_sample
+        else f"<span class='badge b-muted'>/api/v1/preview {html.escape(str(pv_status or '—'))}</span>"
+    )
     rcpt_badge = (
         f"<span class='badge b-ok'>Ed25519 RECEIPT VERIFIED</span>"
         if rcpt_ok
@@ -2063,7 +2144,7 @@ def render_html(snap: dict[str, Any], attestation_doc: Optional[dict[str, Any]] 
   <div class="wrap">
     <div class="telemetry-bar">
       <div class="telemetry-group">
-        <span><span class="dot {'' if run['status'] == 'ok' else 'partial'}"></span>M2M ATLAS v2.4 // GLASS-BOX TELEMETRY</span>
+        <span><span class="dot {'' if run['status'] == 'ok' else 'partial'}"></span>M2M ATLAS v2.5 // GLASS-BOX TELEMETRY</span>
         <span>RUN #{run['run_id']} ({html.escape(run['status']).upper()}) &middot; {mr['total_runs']} TOTAL RUNS</span>
         <span>UTC: {html.escape(run['finished_at_utc'] or '')} <span id="rel-age"></span></span>
         <span>PROBE_DURATION: {run['duration_ms']} ms</span>
@@ -2080,7 +2161,7 @@ def render_html(snap: dict[str, Any], attestation_doc: Optional[dict[str, Any]] 
 
     <header>
       <div>
-        <h1>M2M Atlas <span style="font-size:13px;color:var(--muted);font-weight:400;">v2.4</span></h1>
+        <h1>M2M Atlas <span style="font-size:13px;color:var(--muted);font-weight:400;">v2.5</span></h1>
         <p class="subtitle">Hourly live observatory of the decentralized machine-to-machine web: PayAI x402 Bazaar, Official MCP Registry, Nostr NIP-89/90 DVMs, Hybrid L402+x402 landmarks, Free MCP+A2A landmarks, and Agent Web hubs. Zero mock data.</p>
       </div>
       <div class="nav-links">
@@ -2180,10 +2261,10 @@ def render_html(snap: dict[str, Any], attestation_doc: Optional[dict[str, Any]] 
         <div class="panel" style="margin-bottom:0;background:var(--panel-alt);">
           <div class="panel-head" style="margin-bottom:8px;">
             <h2>Programmatic Verification API (<code>neonlive-x402</code> v{html.escape(str(api_ver))})</h2>
-            <span>{rcpt_badge} {dual_badge} {trust_badge} {wk_badge} <span class="badge b-402">{dual_rail_cnt}/{routes_cnt} 2-ACCEPTS 402</span></span>
+            <span>{settled_badge} {preview_badge} {rcpt_badge} {dual_badge} {trust_badge} {wk_badge} <span class="badge b-402">{dual_rail_cnt}/{routes_cnt} 2-ACCEPTS 402</span></span>
           </div>
           <p style="margin:0 0 8px;font-size:12.5px;">
-            Live {routes_cnt}-route dual-rail x402 v2 API (<code>{html.escape(active_nets)}</code> &middot; Solana ATA ready: <code>{str(sol_ata_ok).lower()}</code> <code>{html.escape(str(sol_ata[:14]))}...</code>) with Ed25519 receipts (<code>key_id={html.escape(str(rcpt_key_id))}</code>, <code>verified={str(rcpt_ok).lower()}</code>):
+            Live {routes_cnt}-route dual-rail x402 v2 API (<code>{html.escape(active_nets)}</code> &middot; Solana ATA ready: <code>{str(sol_ata_ok).lower()}</code> <code>{html.escape(str(sol_ata[:14]))}...</code>) + free signed <code>/api/v1/preview</code> (<code>sample={str(pv_sample).lower()}</code>) &middot; Ed25519 receipts (<code>key_id={html.escape(str(rcpt_key_id))}</code>, <code>verified={str(rcpt_ok).lower()}</code>){f" &middot; settled.tools Base tx <code>{html.escape(st_tx[:10])}...</code>" if st_tx else ""}:
           </p>
           <div style="margin-bottom:8px;font-size:11.5px;" class="mono">
             Official MCP Registry ({mcp_reg_ok}/{len(mcp_reg_srvs)} active): {mcp_reg_pills or '—'}
@@ -2191,14 +2272,16 @@ def render_html(snap: dict[str, Any], attestation_doc: Optional[dict[str, Any]] 
           <div class="table-wrap" style="margin-bottom:8px;">
             <table>
               <thead><tr><th>Endpoint</th><th>Ask</th><th>Capability</th></tr></thead>
-              <tbody>{''.join(api_endpoints_html)}</tbody>
+              <tbody><tr><td><code>GET /api/v1/preview</code></td><td><span class='badge b-ok'>$0.00 FREE</span></td><td class='wrap-cell'>Free (&lt;10ms) Ed25519-signed realistic sample previews for all {routes_cnt} paid routes (<code>sample=true</code>)</td></tr>{''.join(api_endpoints_html)}</tbody>
             </table>
           </div>
           <div class="mono" style="font-size:11.5px;">
             Manifest: <a href="https://neonlive.surge.sh/api-endpoint.json">neonlive.surge.sh/api-endpoint.json</a> &middot;
             <a href="https://mariahlamb34-lab.github.io/api-endpoint.json">GitHub Pages Mirror</a> &middot;
+            <a href="{html.escape(pv_url)}" target="_blank" rel="noopener">/api/v1/preview</a> &middot;
             <a href="https://neonlive.appwrite.network/.well-known/receipt-key.json">receipt-key.json</a> &middot;
             <a href="https://neonlive.appwrite.network/.well-known/x402">.well-known/x402</a> &middot;
+            <a href="{html.escape(st_url)}" target="_blank" rel="noopener">settled.tools</a> &middot;
             <a href="{html.escape(trust_url)}" target="_blank" rel="noopener">x402-trust.com</a>
           </div>
         </div>
@@ -2752,6 +2835,14 @@ def render_html(snap: dict[str, Any], attestation_doc: Optional[dict[str, Any]] 
         if (m.trust_score !== undefined && m.trust_score !== null) notes.push(`score=${{m.trust_score}}`);
         if (m.uptime_30d_pct !== undefined && m.uptime_30d_pct !== null) notes.push(`uptime_30d=${{m.uptime_30d_pct}}%`);
         if (m.listed_endpoints !== undefined && m.listed_endpoints !== null) notes.push(`${{m.listed_endpoints}} listed`);
+        if (m.sample !== undefined) notes.push(`sample=${{m.sample}}`);
+        if (m.previews_count !== undefined) notes.push(`${{m.previews_count}} previews`);
+        if (m.grade) notes.push(`Grade ${{m.grade}}`);
+        if (m.score !== undefined && m.score !== null) notes.push(`${{m.score}}/100`);
+        if (m.delivery_verified !== undefined) notes.push(`delivery_verified=${{m.delivery_verified}}`);
+        if (m.base_tx) notes.push(`tx=${{m.base_tx.slice(0, 10)}}...`);
+        if (m.live_endpoints !== undefined && m.live_endpoints !== null) notes.push(`${{m.live_endpoints}} live endpoints`);
+        if (m.payable_pct !== undefined && m.payable_pct !== null) notes.push(`payable=${{m.payable_pct}}%`);
         if (r.x402_header_present) notes.push('PAYMENT-REQUIRED hdr');
         return `
           <tr>
