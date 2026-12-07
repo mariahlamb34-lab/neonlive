@@ -228,6 +228,8 @@ def build_summary_metrics(snap: dict[str, Any]) -> dict[str, Any]:
         "nostr_dvm_or_agent_count": (s.get("nostr") or {}).get("dvm_or_agent_count"),
         "nostr_nip90_24h_events": (s.get("nostr") or {}).get("nip90_24h_events"),
         "hybrid_landmarks_count": (s.get("hybrid_landmarks") or {}).get("total"),
+        "free_mcp_a2a_landmarks_count": (s.get("free_mcp_a2a_landmarks") or {}).get("total"),
+        "neonlive_x402_trust_verified": (s.get("hybrid_landmarks") or {}).get("neonlive_x402_trust_verified"),
         "agent_hubs_count": (s.get("agent_hubs") or {}).get("total"),
     }
 
@@ -235,7 +237,7 @@ def build_summary_metrics(snap: dict[str, Any]) -> dict[str, Any]:
 def create_attestation(
     out_dir: Path,
     snap: dict[str, Any],
-    artifact_names: tuple[str, ...] = ("atlas.json", "llms.txt", "report-2026-12-07.md"),
+    artifact_names: tuple[str, ...] = ("atlas.json", "llms.txt", "report-2026-12-07.md", "report-002.md"),
     identity_file: Path = DEFAULT_IDENTITY_FILE,
 ) -> dict[str, Any]:
     priv_bytes, pubkey_hex, npub = _load_signing_identity(identity_file)

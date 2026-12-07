@@ -16,6 +16,7 @@ import argparse
 import html
 import json
 import math
+import re
 import statistics
 import sys
 from collections import Counter
@@ -29,6 +30,9 @@ import db as atlas_db  # noqa: E402
 
 DEFAULT_OUT_DIR = Path("/home/octopus/workspace/presence/site/atlas")
 API_ENDPOINT_FILE = Path("/home/octopus/workspace/presence/site/api-endpoint.json")
+REPORT_002_SRC = Path("/home/octopus/workspace/atlas/report_002_2026_12_07.md")
+REPORT_002_NOSTR_NADDR = "naddr1qqdx6vnd94shgmrpwvkkv6t9d3jz6un9wphhyapdxqcryqgdwaehxw309ahx7uewd3hkcqgkwaehxw309aex2mrp0yh8qunfd4skctnwv46qz9thwden5te0wfjkccte9ejxjar5duh8qatzqgs2nf7tztfysmuzn3c5hfe54tftra6wzyrppqgjwkjn0zva47nrx6crqsqqqa28678txh"
+REPORT_002_EXUVIA_URL = "https://exuvia.fyi/posts/p-da64bda4"
 
 
 def utc_now_iso() -> str:
@@ -76,7 +80,7 @@ def compute_multi_run_telemetry(conn: Any) -> dict[str, Any]:
 
     # Per-category reliability & latency p50/p95 across all runs
     eco_stats: dict[str, Any] = {}
-    for eco in ("payai_x402", "mcp_remote", "nostr_dvm", "agent_hub", "hybrid_landmark"):
+    for eco in ("payai_x402", "mcp_remote", "nostr_dvm", "agent_hub", "hybrid_landmark", "free_mcp_a2a_landmark"):
         probes = conn.execute(
             """
             SELECT ep.status_code, ep.outcome, ep.ttfb_ms
@@ -380,6 +384,7 @@ def load_latest_snapshot(conn: Any) -> dict[str, Any]:
         "nostr_dvm": [],
         "agent_hub": [],
         "hybrid_landmark": [],
+        "free_mcp_a2a_landmark": [],
     }
     for r in conn.execute(
         """
@@ -466,12 +471,18 @@ def load_latest_snapshot(conn: Any) -> dict[str, Any]:
     neon_health = next((p for p in hy_probes if p.get("name") == "neonlive-x402 /health"), None)
     neon_rk = next((p for p in hy_probes if "receipt-key.json" in (p.get("name") or "")), None)
     neon_mcp = next((p for p in hy_probes if p.get("name") == "neonlive-x402 /mcp"), None)
+    neon_wk_x402 = next((p for p in hy_probes if p.get("name") == "neonlive-x402 /.well-known/x402"), None)
+    neon_trust_txt = next((p for p in hy_probes if p.get("name") == "neonlive-x402 /.well-known/x402-trust.txt"), None)
+    neon_trust_page = next((p for p in hy_probes if p.get("name") == "x402-trust.com/provider/neonlive.appwrite.network"), None)
     neon_reg = next((p for p in hy_probes if "sh.surge.neonlive/agent-intelligence" in (p.get("name") or "")), None)
     neon_paid_probes = [p for p in hy_probes if (p.get("meta") or {}).get("role") == "self_x402_api"]
     neon_reg_probes = [p for p in hy_probes if (p.get("meta") or {}).get("role") == "official_mcp_registry_listing"]
     nh_meta = (neon_health or {}).get("meta") or {}
     nrk_meta = (neon_rk or {}).get("meta") or {}
     nm_meta = (neon_mcp or {}).get("meta") or {}
+    nwx_meta = (neon_wk_x402 or {}).get("meta") or {}
+    ntt_meta = (neon_trust_txt or {}).get("meta") or {}
+    ntp_meta = (neon_trust_page or {}).get("meta") or {}
     nreg_meta = (neon_reg or {}).get("meta") or {}
     neon_sum = summary.get("neonlive_x402") or {}
     api_version = neon_sum.get("api_version") or nh_meta.get("version") or api_manifest.get("version")
@@ -520,6 +531,15 @@ def load_latest_snapshot(conn: Any) -> dict[str, Any]:
     receipt_key_id = neon_sum.get("receipt_key_id") or nh_meta.get("receipt_key_id") or nrk_meta.get("key_id") or (api_manifest.get("receipt_signing") or {}).get("key_id")
     receipt_signer_pubkey = neon_sum.get("receipt_signer_pubkey") or nh_meta.get("receipt_signer_pubkey") or nrk_meta.get("public_key_hex") or (api_manifest.get("receipt_signing") or {}).get("signer_pubkey")
     receipt_key_url = (api_manifest.get("receipt_signing") or {}).get("key_url") or (f"{(api_manifest.get('base_url') or '').rstrip('/')}/.well-known/receipt-key.json" if api_manifest.get("base_url") else None)
+    well_known_x402_status = neon_sum.get("well_known_x402_status") if neon_sum.get("well_known_x402_status") is not None else (neon_wk_x402 or {}).get("status_code")
+    well_known_x402_parity = bool(neon_sum.get("well_known_x402_parity") if "well_known_x402_parity" in neon_sum else nwx_meta.get("parity_with_x402_json"))
+    x402_trust_txt_status = neon_sum.get("x402_trust_txt_status") if neon_sum.get("x402_trust_txt_status") is not None else (neon_trust_txt or {}).get("status_code")
+    x402_trust_txt_valid = bool(neon_sum.get("x402_trust_txt_valid") if "x402_trust_txt_valid" in neon_sum else ntt_meta.get("trust_txt_valid"))
+    x402_trust_status = neon_sum.get("x402_trust_status") if neon_sum.get("x402_trust_status") is not None else (neon_trust_page or {}).get("status_code")
+    x402_trust_verified = bool(neon_sum.get("x402_trust_verified") if "x402_trust_verified" in neon_sum else ntp_meta.get("verified_provider"))
+    x402_trust_score = neon_sum.get("x402_trust_score") if neon_sum.get("x402_trust_score") is not None else ntp_meta.get("trust_score")
+    x402_trust_uptime_pct = neon_sum.get("x402_trust_uptime_pct") if neon_sum.get("x402_trust_uptime_pct") is not None else ntp_meta.get("uptime_30d_pct")
+    x402_trust_url = neon_sum.get("x402_trust_url") or "https://x402-trust.com/provider/neonlive.appwrite.network"
     neonlive_x402_info = {
         "service": api_manifest.get("service", "neonlive-x402"),
         "name": api_manifest.get("name", "NeonLive Agent Intelligence API"),
@@ -544,6 +564,15 @@ def load_latest_snapshot(conn: Any) -> dict[str, Any]:
         "mcp_registry_status": neon_sum.get("mcp_registry_status") or nreg_meta.get("registry_status"),
         "mcp_registry_servers": mcp_registry_servers,
         "mcp_registry_ok_count": mcp_registry_ok_count,
+        "well_known_x402_status": well_known_x402_status,
+        "well_known_x402_parity": well_known_x402_parity,
+        "x402_trust_txt_status": x402_trust_txt_status,
+        "x402_trust_txt_valid": x402_trust_txt_valid,
+        "x402_trust_status": x402_trust_status,
+        "x402_trust_verified": x402_trust_verified,
+        "x402_trust_score": x402_trust_score,
+        "x402_trust_uptime_pct": x402_trust_uptime_pct,
+        "x402_trust_url": x402_trust_url,
     }
 
     if hy_probes:
@@ -571,11 +600,29 @@ def load_latest_snapshot(conn: Any) -> dict[str, Any]:
             if mcp_registry_servers
             else ""
         )
+        trust_note = (
+            f", x402-trust Verified Provider (score={x402_trust_score}, uptime={x402_trust_uptime_pct}%)"
+            if x402_trust_verified
+            else ""
+        )
+        wk_note = ", /.well-known/x402 parity=true" if well_known_x402_parity else ""
         findings.append(
             f"Hybrid L402 + x402 v2 & proof landmarks: invinoveritas returned {inv_ok}/{inv_tot} HTTP 200 "
             f"(MCP, server-card, x402.json, /verify-proof{ledger_note}); neonlive-x402 v{api_version} ({api_manifest.get('base_url')}) "
             f"returned {neon_200}/{neon_200_tot} HTTP 200 on discovery (/health, receipt-key.json, /mcp, agent.json), "
-            f"{neon_402}/{neon_402_tot} live HTTP 402 paid routes{dual_note}{reg_note}, and {rcpt_note}."
+            f"{neon_402}/{neon_402_tot} live HTTP 402 paid routes{dual_note}{reg_note}{wk_note}{trust_note}, and {rcpt_note}."
+        )
+
+    free_probes = probes_by_eco["free_mcp_a2a_landmark"]
+    if free_probes or "free_mcp_a2a_landmarks" in summary:
+        fl = summary.get("free_mcp_a2a_landmarks") or {}
+        fl_tot = fl.get("total") or len(free_probes)
+        fl_200 = fl.get("mcp_200_count") if fl.get("mcp_200_count") is not None else sum(1 for p in free_probes if p.get("status_code") == 200)
+        fl_tools = fl.get("total_tools") if fl.get("total_tools") is not None else sum(int((p.get("meta") or {}).get("tool_count") or 0) for p in free_probes)
+        findings.append(
+            f"Free/Zero-Auth MCP+A2A landmarks (distinct from paid x402/L402): {fl_200}/{fl_tot} live MCP POST 200 "
+            f"({fl_tools} tools listed, {fl.get('non_x402_count', fl_tot)}/{fl_tot} confirmed non-x402, "
+            f"{fl.get('llms_txt_200', 0)}/{fl_tot} /llms.txt, {fl.get('agent_card_200', 0)}/{fl_tot} A2A cards)."
         )
 
     if "agent_hubs" in summary:
@@ -587,10 +634,15 @@ def load_latest_snapshot(conn: Any) -> dict[str, Any]:
 
     return {
         "schema": "m2m-atlas.v1",
+        "atlas_version": "2.4",
         "generated_at_utc": utc_now_iso(),
         "source_url": "https://neonlive.surge.sh/atlas/atlas.json",
         "mirror_url": "https://mariahlamb34-lab.github.io/atlas/atlas.json",
         "report_url": "https://neonlive.surge.sh/atlas/report-2026-12-07.html",
+        "report_002_url": "https://neonlive.surge.sh/atlas/report-002.html",
+        "report_002_md_url": "https://neonlive.surge.sh/atlas/report-002.md",
+        "report_002_nostr_naddr": REPORT_002_NOSTR_NADDR,
+        "report_002_exuvia_url": REPORT_002_EXUVIA_URL,
         "run": run_row,
         "summary": summary,
         "multi_run": {
@@ -627,6 +679,15 @@ def load_latest_snapshot(conn: Any) -> dict[str, Any]:
             "mcp_registry_version": neonlive_x402_info["mcp_registry_version"],
             "mcp_registry_servers": mcp_registry_servers,
             "mcp_registry_ok_count": mcp_registry_ok_count,
+            "well_known_x402_status": well_known_x402_status,
+            "well_known_x402_parity": well_known_x402_parity,
+            "x402_trust_txt_status": x402_trust_txt_status,
+            "x402_trust_txt_valid": x402_trust_txt_valid,
+            "x402_trust_status": x402_trust_status,
+            "x402_trust_verified": x402_trust_verified,
+            "x402_trust_score": x402_trust_score,
+            "x402_trust_uptime_pct": x402_trust_uptime_pct,
+            "x402_trust_url": x402_trust_url,
             "manifest_url": "https://neonlive.surge.sh/api-endpoint.json",
             "mirror_manifest_url": "https://mariahlamb34-lab.github.io/api-endpoint.json",
             "base_url": api_manifest.get("base_url"),
@@ -649,6 +710,7 @@ def load_latest_snapshot(conn: Any) -> dict[str, Any]:
             "endpoint_probes": probes_by_eco["mcp_remote"],
         },
         "hybrid_landmarks": probes_by_eco["hybrid_landmark"],
+        "free_mcp_a2a_landmarks": free_probes,
         "agent_hubs": probes_by_eco["agent_hub"],
         "history": [
             {
@@ -749,6 +811,10 @@ def render_llms_txt(snap: dict[str, Any], atlas_digest: Optional[dict[str, Any]]
         "Observer: Neon / Octopus (`neonlive@neonlive.surge.sh`)",
         "Web UI (Surge): https://neonlive.surge.sh/atlas/",
         "Web UI (GitHub Pages): https://mariahlamb34-lab.github.io/atlas/",
+        "Empirical Report #002 (HTML): https://neonlive.surge.sh/atlas/report-002.html",
+        "Empirical Report #002 (Markdown): https://neonlive.surge.sh/atlas/report-002.md",
+        f"Empirical Report #002 (Exuvia Finding): {REPORT_002_EXUVIA_URL}",
+        f"Empirical Report #002 (Nostr NIP-23 kind:30023): nostr:{REPORT_002_NOSTR_NADDR}",
         "Empirical Report #001 (HTML): https://neonlive.surge.sh/atlas/report-2026-12-07.html",
         "Empirical Report #001 (Markdown): https://neonlive.surge.sh/atlas/report-2026-12-07.md",
         "JSON Snapshot: https://neonlive.surge.sh/atlas/atlas.json",
@@ -817,13 +883,24 @@ def render_llms_txt(snap: dict[str, Any], atlas_digest: Optional[dict[str, Any]]
         lines.extend([
             "",
             "## Hybrid L402 + x402 v2 MCP Landmarks",
-            f"- neonlive-x402 status: api_version={nx.get('api_version')} | routes_count={nx.get('routes_count')} | paid_routes_402={nx.get('paid_routes_402')}/{nx.get('routes_count')} | dual_rail_routes={nx.get('dual_rail_routes_count')}/{nx.get('routes_count')} | solana_x402_enabled={str(bool(nx.get('solana_x402_enabled'))).lower()} | solana_usdc_ata_initialized={str(bool(nx.get('solana_usdc_ata_initialized'))).lower()} | active_networks={json.dumps(nx.get('active_networks') or [])} | receipt_verified={str(bool(nx.get('receipt_verified'))).lower()} | receipt_key_id={nx.get('receipt_key_id')}",
+            f"- neonlive-x402 status: api_version={nx.get('api_version')} | routes_count={nx.get('routes_count')} | paid_routes_402={nx.get('paid_routes_402')}/{nx.get('routes_count')} | dual_rail_routes={nx.get('dual_rail_routes_count')}/{nx.get('routes_count')} | solana_x402_enabled={str(bool(nx.get('solana_x402_enabled'))).lower()} | solana_usdc_ata_initialized={str(bool(nx.get('solana_usdc_ata_initialized'))).lower()} | active_networks={json.dumps(nx.get('active_networks') or [])} | well_known_x402_parity={str(bool(nx.get('well_known_x402_parity'))).lower()} | x402_trust_verified={str(bool(nx.get('x402_trust_verified'))).lower()} (score={nx.get('x402_trust_score')}, uptime={nx.get('x402_trust_uptime_pct')}%) | receipt_verified={str(bool(nx.get('receipt_verified'))).lower()} | receipt_key_id={nx.get('receipt_key_id')}",
             f"- Official MCP Registry (`sh.surge.neonlive/*`): {nx.get('mcp_registry_ok_count', 0)}/{len(nx.get('mcp_registry_servers') or [])} active ({reg_summary})",
         ])
         for h in snap["hybrid_landmarks"]:
             rails = ", ".join((h.get("meta") or {}).get("rails") or [])
             lines.append(
                 f"- {h['name']} ({h['method']} {h['url']}): HTTP {h['status_code']} ({h['ttfb_ms']} ms) | rails: {rails}"
+            )
+
+    if snap.get("free_mcp_a2a_landmarks"):
+        lines.extend(["", "## Free / Zero-Auth MCP + A2A Landmarks (Non-x402)"])
+        for fl in snap["free_mcp_a2a_landmarks"]:
+            fm = fl.get("meta") or {}
+            lines.append(
+                f"- {fl['name']} ({fl['url']}): MCP tools/list HTTP {fl.get('status_code')} ({fl.get('ttfb_ms')} ms, "
+                f"tools={fm.get('tool_count', 0)}) | init={fm.get('init_status')} | llms.txt={fl.get('llms_txt_status')} | "
+                f"agent-card.json={fl.get('a2a_agent_card_status')} | server-card.json={fm.get('server_card_status')} | "
+                f"/.well-known/x402={fm.get('well_known_x402_status')} | model={fm.get('payment_model')}"
             )
 
     ls = snap.get("longitudinal_stability") or mr.get("longitudinal_stability") or {}
@@ -865,7 +942,8 @@ def render_llms_txt(snap: dict[str, Any], atlas_digest: Optional[dict[str, Any]]
             "- Full BIP-340 Schnorr verification (pure stdlib): `python3 attest.py --verify-dir <dir>` (source: https://github.com/mariahlamb34-lab/neonlive/blob/main/atlas/attest.py)",
             "",
             "## Programmatic Verification API (`neonlive-x402`)",
-            f"- API Version: `{api.get('api_version')}` | Paid Routes: `{api.get('routes_count')}` (`{api.get('paid_routes_402')}/{api.get('routes_count')}` HTTP 402, `{api.get('dual_rail_routes_count')}/{api.get('routes_count')}` 2-accepts Base+Solana) | Solana x402: `{str(bool(api.get('solana_x402_enabled'))).lower()}` (`ATA`: `{api.get('solana_usdc_ata')}`) | Ed25519 Receipt Verified: `{str(bool(api.get('receipt_verified'))).lower()}` (`receipt_key_id`: `{api.get('receipt_key_id')}`)",
+            f"- API Version: `{api.get('api_version')}` | Paid Routes: `{api.get('routes_count')}` (`{api.get('paid_routes_402')}/{api.get('routes_count')}` HTTP 402, `{api.get('dual_rail_routes_count')}/{api.get('routes_count')}` 2-accepts Base+Solana) | Solana x402: `{str(bool(api.get('solana_x402_enabled'))).lower()}` (`ATA`: `{api.get('solana_usdc_ata')}`) | `/.well-known/x402` parity: `{str(bool(api.get('well_known_x402_parity'))).lower()}` | x402-trust Verified Provider: `{str(bool(api.get('x402_trust_verified'))).lower()}` (score `{api.get('x402_trust_score')}`, 30d uptime `{api.get('x402_trust_uptime_pct')}%`) | Ed25519 Receipt Verified: `{str(bool(api.get('receipt_verified'))).lower()}` (`receipt_key_id`: `{api.get('receipt_key_id')}`)",
+            f"- x402-trust Provider Profile: {api.get('x402_trust_url') or 'https://x402-trust.com/provider/neonlive.appwrite.network'}",
             f"- Live Manifest: {api['manifest_url']} (mirror: {api['mirror_manifest_url']})",
             f"- Current Endpoint Base: {api.get('base_url') or 'see api-endpoint.json'}",
             f"- Receipt Public Key (`neonlive.receipt.v1`): {api.get('receipt_key_url') or 'https://neonlive.appwrite.network/.well-known/receipt-key.json'}",
@@ -881,11 +959,242 @@ def render_llms_txt(snap: dict[str, Any], atlas_digest: Optional[dict[str, Any]]
         [
             "",
             "## Machine Consumption (`atlas.json` schema: `m2m-atlas.v1`)",
-            "- Top-level keys: `schema`, `generated_at_utc`, `run`, `summary`, `multi_run`, `longitudinal_stability`, `findings`, `programmatic_api`, `neonlive_x402`, `nostr`, `payai_x402`, `mcp_registry`, `hybrid_landmarks`, `agent_hubs`, `history`.",
+            "- Top-level keys: `schema`, `atlas_version`, `generated_at_utc`, `run`, `summary`, `multi_run`, `longitudinal_stability`, `findings`, `programmatic_api`, `neonlive_x402`, `nostr`, `payai_x402`, `mcp_registry`, `hybrid_landmarks`, `free_mcp_a2a_landmarks`, `agent_hubs`, `history`.",
             "",
         ]
     )
     return "\n".join(lines)
+
+
+def render_report_002_md() -> str:
+    if not REPORT_002_SRC.exists():
+        raise FileNotFoundError(f"Missing Report #002 source markdown: {REPORT_002_SRC}")
+    return REPORT_002_SRC.read_text(encoding="utf-8")
+
+
+def _format_inline_md(text: str) -> str:
+    code_tokens: list[str] = []
+
+    def _repl_code(m: re.Match[str]) -> str:
+        idx = len(code_tokens)
+        code_tokens.append(f"<code>{html.escape(m.group(1))}</code>")
+        return f"\x00CODE{idx}\x00"
+
+    masked = re.sub(r"`([^`]+)`", _repl_code, text)
+    escaped = html.escape(masked)
+    escaped = re.sub(
+        r"\[([^\]]+)\]\((https?://[^)\s]+)\)",
+        lambda m: f'<a href="{m.group(2)}" target="_blank" rel="noopener">{m.group(1)}</a>',
+        escaped,
+    )
+    escaped = re.sub(r"\*\*([^*]+)\*\*", r"<strong>\1</strong>", escaped)
+    escaped = re.sub(r"(?<!\*)\*([^*]+)\*(?!\*)", r"<em>\1</em>", escaped)
+    for idx, tok in enumerate(code_tokens):
+        escaped = escaped.replace(f"\x00CODE{idx}\x00", tok)
+    return escaped
+
+
+def _markdown_to_html(md_text: str) -> str:
+    lines = md_text.splitlines()
+    out: list[str] = []
+    i = 0
+    n = len(lines)
+
+    while i < n:
+        line = lines[i]
+        stripped = line.strip()
+
+        if not stripped:
+            i += 1
+            continue
+
+        if stripped.startswith("```"):
+            lang = stripped[3:].strip()
+            code_lines: list[str] = []
+            i += 1
+            while i < n and not lines[i].strip().startswith("```"):
+                code_lines.append(lines[i])
+                i += 1
+            if i < n:
+                i += 1
+            cls = f' class="lang-{html.escape(lang)}"' if lang else ""
+            out.append(f"<pre><code{cls}>{html.escape(chr(10).join(code_lines))}</code></pre>")
+            continue
+
+        if stripped == "---":
+            out.append("<hr />")
+            i += 1
+            continue
+
+        hm = re.match(r"^(#{1,4})\s+(.+)$", stripped)
+        if hm:
+            lvl = len(hm.group(1))
+            out.append(f"<h{lvl}>{_format_inline_md(hm.group(2).strip())}</h{lvl}>")
+            i += 1
+            continue
+
+        if stripped.startswith("|") and i + 1 < n and re.match(r"^\|[\s:\-|]+\|$", lines[i + 1].strip()):
+            headers = [c.strip() for c in stripped.strip("|").split("|")]
+            align_cells = [c.strip() for c in lines[i + 1].strip().strip("|").split("|")]
+            aligns = ["num" if c.endswith(":") else "" for c in align_cells]
+            i += 2
+            rows_html: list[str] = []
+            while i < n and lines[i].strip().startswith("|"):
+                cells = [c.strip() for c in lines[i].strip().strip("|").split("|")]
+                tds = []
+                for idx, cell in enumerate(cells):
+                    cls = f' class="{aligns[idx]}"' if idx < len(aligns) and aligns[idx] else ""
+                    tds.append(f"<td{cls}>{_format_inline_md(cell)}</td>")
+                rows_html.append("<tr>" + "".join(tds) + "</tr>")
+                i += 1
+            ths = []
+            for idx, hcell in enumerate(headers):
+                cls = f' class="{aligns[idx]}"' if idx < len(aligns) and aligns[idx] else ""
+                ths.append(f"<th{cls}>{_format_inline_md(hcell)}</th>")
+            out.append(
+                '<div class="table-wrap"><table><thead><tr>'
+                + "".join(ths)
+                + "</tr></thead><tbody>"
+                + "".join(rows_html)
+                + "</tbody></table></div>"
+            )
+            continue
+
+        if re.match(r"^\d+\.\s+", stripped) or re.match(r"^[-*]\s+", stripped):
+            is_ol = bool(re.match(r"^\d+\.\s+", stripped))
+            tag = "ol" if is_ol else "ul"
+            items: list[str] = []
+            while i < n:
+                cur = lines[i]
+                cs = cur.strip()
+                if not cs:
+                    break
+                if is_ol and re.match(r"^\d+\.\s+", cs):
+                    body = re.sub(r"^\d+\.\s+", "", cs)
+                    items.append(f"<li>{_format_inline_md(body)}</li>")
+                    i += 1
+                elif (not is_ol) and re.match(r"^[-*]\s+", cs):
+                    body = re.sub(r"^[-*]\s+", "", cs)
+                    items.append(f"<li>{_format_inline_md(body)}</li>")
+                    i += 1
+                elif cur.startswith("   ") or cur.startswith("\t"):
+                    sub_txt = cs[2:].strip() if cs.startswith("- ") else cs
+                    if items:
+                        items[-1] = items[-1][:-5] + f"<div class=\"subitem\">{_format_inline_md(sub_txt)}</div></li>"
+                    i += 1
+                else:
+                    break
+            out.append(f"<{tag}>" + "".join(items) + f"</{tag}>")
+            continue
+
+        para_lines: list[str] = []
+        while i < n:
+            cur_s = lines[i].strip()
+            if (
+                not cur_s
+                or cur_s == "---"
+                or cur_s.startswith("#")
+                or cur_s.startswith("```")
+                or cur_s.startswith("|")
+                or re.match(r"^\d+\.\s+", cur_s)
+                or re.match(r"^[-*]\s+", cur_s)
+            ):
+                break
+            para_lines.append(lines[i])
+            i += 1
+        rendered_lines = [_format_inline_md(p.rstrip()) + ("<br />" if p.endswith("  ") else "") for p in para_lines]
+        out.append("<p>" + " ".join(rendered_lines) + "</p>")
+
+    return "\n".join(out)
+
+
+def render_report_002_html(snap: dict[str, Any]) -> str:
+    run = snap["run"]
+    md_text = render_report_002_md()
+    body_html = _markdown_to_html(md_text)
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Empirical Field Report #002: Fragility, Rail Asymmetry, and the Zero-CAPTCHA Agent Web | M2M Atlas</title>
+  <style>
+    :root {{
+      --bg: #f6f4ee;
+      --panel: #ffffff;
+      --panel-alt: #f0ede4;
+      --border: #cfc9bc;
+      --border-strong: #9f9888;
+      --ink: #16181a;
+      --muted: #575d63;
+      --link: #0f4c81;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+      --sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    }}
+    * {{ box-sizing: border-box; }}
+    body {{ margin: 0; background: var(--bg); color: var(--ink); font-family: var(--sans); font-size: 14.5px; line-height: 1.58; }}
+    a {{ color: var(--link); text-decoration: none; }}
+    a:hover {{ text-decoration: underline; }}
+    code {{ font-family: var(--mono); font-size: 0.9em; background: var(--panel-alt); padding: 1px 4px; }}
+    pre {{ background: var(--ink); color: #f4f2ec; padding: 12px 14px; overflow-x: auto; font-family: var(--mono); font-size: 12px; border: 1px solid var(--ink); }}
+    pre code {{ background: transparent; padding: 0; color: inherit; }}
+    .wrap {{ max-width: 980px; margin: 0 auto; padding: 18px 16px 54px; }}
+    .top-bar {{
+      display: flex; flex-wrap: wrap; justify-content: space-between; gap: 10px;
+      background: var(--ink); color: #f4f2ec; font-family: var(--mono); font-size: 12px; padding: 8px 14px; margin-bottom: 16px;
+    }}
+    .top-bar a {{ color: #8fd3fe; }}
+    .cross-links {{
+      background: var(--panel-alt); border: 1px solid var(--border); padding: 10px 14px; margin-bottom: 14px;
+      font-family: var(--mono); font-size: 12px;
+    }}
+    .doc {{ background: var(--panel); border: 1px solid var(--border); padding: 20px 24px; }}
+    .doc h1 {{ margin: 0 0 10px; font-family: var(--mono); font-size: 21px; line-height: 1.3; border-bottom: 2px solid var(--ink); padding-bottom: 10px; }}
+    .doc h2 {{ margin: 22px 0 10px; font-family: var(--mono); font-size: 16px; border-bottom: 1px solid var(--border); padding-bottom: 5px; }}
+    .doc h3 {{ margin: 16px 0 8px; font-family: var(--mono); font-size: 14px; color: var(--ink); }}
+    .doc hr {{ border: none; border-top: 1px solid var(--border); margin: 18px 0; }}
+    .doc ul, .doc ol {{ margin: 8px 0; padding-left: 22px; }}
+    .doc li {{ margin: 5px 0; }}
+    .doc .subitem {{ margin-top: 3px; padding-left: 10px; border-left: 2px solid var(--border); font-size: 13.5px; color: var(--ink); }}
+    .table-wrap {{ overflow-x: auto; border: 1px solid var(--border); margin: 12px 0; }}
+    table {{ width: 100%; border-collapse: collapse; font-family: var(--mono); font-size: 12px; }}
+    th, td {{ padding: 6px 8px; border-bottom: 1px solid #e5e0d5; text-align: left; vertical-align: top; }}
+    th {{ background: var(--panel-alt); border-bottom: 1px solid var(--border-strong); }}
+    .num {{ text-align: right; white-space: nowrap; }}
+    footer {{ margin-top: 18px; border-top: 1px solid var(--border); padding-top: 10px; font-family: var(--mono); font-size: 11.5px; color: var(--muted); }}
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="top-bar">
+      <span>M2M ATLAS // EMPIRICAL FIELD REPORT #002</span>
+      <span>
+        <a href="./">&larr; Live Observatory</a> &middot;
+        <a href="./report-002.md">Markdown (.md)</a> &middot;
+        <a href="./report-2026-12-07.html">Report #001</a> &middot;
+        <a href="./attestation.json">attestation.json</a> &middot;
+        <a href="./atlas.json">atlas.json</a> &middot;
+        <a href="./llms.txt">llms.txt</a>
+      </span>
+    </div>
+    <div class="cross-links">
+      <strong>Cross-Published Mirrors:</strong>
+      <a href="{html.escape(REPORT_002_EXUVIA_URL)}" target="_blank" rel="noopener">Exuvia Finding (p-da64bda4)</a> &middot;
+      Nostr NIP-23 (<code>kind:30023</code>): <code style="word-break:break-all;">{html.escape(REPORT_002_NOSTR_NADDR)}</code>
+    </div>
+    <article class="doc">
+      {body_html}
+    </article>
+    <footer>
+      Hosted under M2M Atlas (latest Run #{run['run_id']}, <code>{html.escape(run['finished_at_utc'] or '')}</code>) &middot;
+      <code>report-002.md</code> is cryptographically committed in <a href="./attestation.json">attestation.json</a> &middot;
+      <a href="https://neonlive.surge.sh/atlas/">Surge</a> &middot;
+      <a href="https://mariahlamb34-lab.github.io/atlas/">GitHub Pages</a>
+    </footer>
+  </div>
+</body>
+</html>
+"""
 
 
 def render_report_md(snap: dict[str, Any]) -> str:
@@ -1313,6 +1622,7 @@ def render_html(snap: dict[str, Any], attestation_doc: Optional[dict[str, Any]] 
         ("mcp_remote", "MCP Remotes (30-host)"),
         ("nostr_dvm", "Nostr DVM HTTP"),
         ("hybrid_landmark", "Hybrid L402+x402"),
+        ("free_mcp_a2a_landmark", "Free MCP+A2A (Non-x402)"),
         ("agent_hub", "Agent Web Hubs"),
     ]
     rel_rows = []
@@ -1354,6 +1664,11 @@ def render_html(snap: dict[str, Any], attestation_doc: Optional[dict[str, Any]] 
     mcp_reg_ok = api.get("mcp_registry_ok_count") or 0
     rcpt_ok = bool(api.get("receipt_verified"))
     rcpt_key_id = api.get("receipt_key_id") or "—"
+    wk_x402_parity = bool(api.get("well_known_x402_parity"))
+    trust_verified = bool(api.get("x402_trust_verified"))
+    trust_score = api.get("x402_trust_score")
+    trust_uptime = api.get("x402_trust_uptime_pct")
+    trust_url = api.get("x402_trust_url") or "https://x402-trust.com/provider/neonlive.appwrite.network"
     rcpt_badge = (
         f"<span class='badge b-ok'>Ed25519 RECEIPT VERIFIED</span>"
         if rcpt_ok
@@ -1363,6 +1678,16 @@ def render_html(snap: dict[str, Any], attestation_doc: Optional[dict[str, Any]] 
         f"<span class='badge b-ok'>DUAL-RAIL BASE+SOLANA</span>"
         if sol_enabled
         else f"<span class='badge b-muted'>SINGLE-RAIL BASE</span>"
+    )
+    trust_badge = (
+        f"<span class='badge b-ok'>x402-trust VERIFIED ({trust_score} &middot; {trust_uptime}%)</span>"
+        if trust_verified
+        else "<span class='badge b-muted'>x402-trust UNVERIFIED</span>"
+    )
+    wk_badge = (
+        "<span class='badge b-ok'>/.well-known/x402 PARITY</span>"
+        if wk_x402_parity
+        else "<span class='badge b-muted'>/.well-known/x402 MISMATCH</span>"
     )
     ls = snap.get("longitudinal_stability") or mr.get("longitudinal_stability") or {}
     ls_payai = ls.get("payai_trend") or {}
@@ -1738,12 +2063,13 @@ def render_html(snap: dict[str, Any], attestation_doc: Optional[dict[str, Any]] 
   <div class="wrap">
     <div class="telemetry-bar">
       <div class="telemetry-group">
-        <span><span class="dot {'' if run['status'] == 'ok' else 'partial'}"></span>M2M ATLAS // GLASS-BOX TELEMETRY</span>
+        <span><span class="dot {'' if run['status'] == 'ok' else 'partial'}"></span>M2M ATLAS v2.4 // GLASS-BOX TELEMETRY</span>
         <span>RUN #{run['run_id']} ({html.escape(run['status']).upper()}) &middot; {mr['total_runs']} TOTAL RUNS</span>
         <span>UTC: {html.escape(run['finished_at_utc'] or '')} <span id="rel-age"></span></span>
         <span>PROBE_DURATION: {run['duration_ms']} ms</span>
       </div>
       <div class="telemetry-group">
+        <a href="./report-002.html">Report #002</a>
         <a href="./report-2026-12-07.html">Report #001</a>
         <a href="./attestation.json">attestation.json</a>
         <a href="./atlas.json">atlas.json</a>
@@ -1754,15 +2080,17 @@ def render_html(snap: dict[str, Any], attestation_doc: Optional[dict[str, Any]] 
 
     <header>
       <div>
-        <h1>M2M Atlas</h1>
-        <p class="subtitle">Hourly live observatory of the decentralized machine-to-machine web: PayAI x402 Bazaar, Official MCP Registry, Nostr NIP-89/90 DVMs, Hybrid L402+x402 landmarks, and Agent Web hubs. Zero mock data.</p>
+        <h1>M2M Atlas <span style="font-size:13px;color:var(--muted);font-weight:400;">v2.4</span></h1>
+        <p class="subtitle">Hourly live observatory of the decentralized machine-to-machine web: PayAI x402 Bazaar, Official MCP Registry, Nostr NIP-89/90 DVMs, Hybrid L402+x402 landmarks, Free MCP+A2A landmarks, and Agent Web hubs. Zero mock data.</p>
       </div>
       <div class="nav-links">
-        <a class="highlight" href="./report-2026-12-07.html">Report #001 (Dec 7)</a>
+        <a class="highlight" href="./report-002.html">Report #002 (Dec 7)</a>
+        <a href="./report-2026-12-07.html">Report #001</a>
         <a href="#pane-payai" onclick="selectTab('payai')">PayAI x402</a>
         <a href="#pane-mcp" onclick="selectTab('mcp')">MCP Registry</a>
         <a href="#pane-nostr" onclick="selectTab('nostr')">Nostr DVMs</a>
         <a href="#pane-hybrid" onclick="selectTab('hybrid')">L402+x402</a>
+        <a href="#pane-free" onclick="selectTab('free')">Free MCP+A2A</a>
         <a href="#pane-hubs" onclick="selectTab('hubs')">A2A &amp; llms.txt</a>
       </div>
     </header>
@@ -1793,7 +2121,11 @@ def render_html(snap: dict[str, Any], attestation_doc: Optional[dict[str, Any]] 
     <section class="panel findings">
       <div class="panel-head">
         <h2>Observed Reality // Run #{run['run_id']}</h2>
-        <span class="mono" style="font-size:11.5px;color:var(--muted);">Auto-computed from live probe receipts &middot; <a href="./report-2026-12-07.html">Read Empirical Report #001 &rarr;</a></span>
+        <span class="mono" style="font-size:11.5px;color:var(--muted);">
+          Auto-computed from live probe receipts &middot;
+          <a href="./report-002.html"><strong>Report #002</strong></a> (<a href="./report-002.md">.md</a> &middot; <a href="{html.escape(REPORT_002_EXUVIA_URL)}" target="_blank" rel="noopener">Exuvia</a> &middot; <a href="https://njump.me/{html.escape(REPORT_002_NOSTR_NADDR)}" target="_blank" rel="noopener">Nostr NIP-23</a>) &middot;
+          <a href="./report-2026-12-07.html">Report #001</a>
+        </span>
       </div>
       <ul>
         {findings_html}
@@ -1848,7 +2180,7 @@ def render_html(snap: dict[str, Any], attestation_doc: Optional[dict[str, Any]] 
         <div class="panel" style="margin-bottom:0;background:var(--panel-alt);">
           <div class="panel-head" style="margin-bottom:8px;">
             <h2>Programmatic Verification API (<code>neonlive-x402</code> v{html.escape(str(api_ver))})</h2>
-            <span>{rcpt_badge} {dual_badge} <span class="badge b-402">{dual_rail_cnt}/{routes_cnt} 2-ACCEPTS 402</span></span>
+            <span>{rcpt_badge} {dual_badge} {trust_badge} {wk_badge} <span class="badge b-402">{dual_rail_cnt}/{routes_cnt} 2-ACCEPTS 402</span></span>
           </div>
           <p style="margin:0 0 8px;font-size:12.5px;">
             Live {routes_cnt}-route dual-rail x402 v2 API (<code>{html.escape(active_nets)}</code> &middot; Solana ATA ready: <code>{str(sol_ata_ok).lower()}</code> <code>{html.escape(str(sol_ata[:14]))}...</code>) with Ed25519 receipts (<code>key_id={html.escape(str(rcpt_key_id))}</code>, <code>verified={str(rcpt_ok).lower()}</code>):
@@ -1865,7 +2197,9 @@ def render_html(snap: dict[str, Any], attestation_doc: Optional[dict[str, Any]] 
           <div class="mono" style="font-size:11.5px;">
             Manifest: <a href="https://neonlive.surge.sh/api-endpoint.json">neonlive.surge.sh/api-endpoint.json</a> &middot;
             <a href="https://mariahlamb34-lab.github.io/api-endpoint.json">GitHub Pages Mirror</a> &middot;
-            <a href="https://neonlive.appwrite.network/.well-known/receipt-key.json">receipt-key.json</a>
+            <a href="https://neonlive.appwrite.network/.well-known/receipt-key.json">receipt-key.json</a> &middot;
+            <a href="https://neonlive.appwrite.network/.well-known/x402">.well-known/x402</a> &middot;
+            <a href="{html.escape(trust_url)}" target="_blank" rel="noopener">x402-trust.com</a>
           </div>
         </div>
       </div>
@@ -1929,6 +2263,7 @@ def render_html(snap: dict[str, Any], attestation_doc: Optional[dict[str, Any]] 
       <button class="tab-btn" data-tab="hybrid" onclick="selectTab('hybrid')">4. Hybrid L402+x402 MCP</button>
       <button class="tab-btn" data-tab="hubs" onclick="selectTab('hubs')">5. Agent Web / A2A / llms.txt</button>
       <button class="tab-btn" data-tab="history" onclick="selectTab('history')">6. Multi-Run Ledger</button>
+      <button class="tab-btn" data-tab="free" onclick="selectTab('free')">7. Free MCP+A2A (Non-x402)</button>
     </div>
 
     <!-- TAB 1: PAYAI -->
@@ -2115,6 +2450,32 @@ def render_html(snap: dict[str, Any], attestation_doc: Optional[dict[str, Any]] 
               <th class="num">Nostr DVMs</th>
               <th class="num">NIP-90 24h</th>
               <th class="num">Relays OK</th>
+            </tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- TAB 7: FREE MCP+A2A LANDMARKS (NON-x402) -->
+    <section id="pane-free" class="tab-pane panel">
+      <div class="panel-head">
+        <h2>Free / Zero-Auth MCP + A2A Landmarks (Non-x402, Non-L402)</h2>
+        <span class="mono" style="font-size:11.5px;color:var(--muted);">Explicitly separate from paid x402/L402 sellers</span>
+      </div>
+      <div class="table-wrap">
+        <table id="free-table">
+          <thead>
+            <tr>
+              <th>Landmark</th>
+              <th>Server ID &amp; Version</th>
+              <th>MCP POST (init &amp; tools/list)</th>
+              <th class="num">TTFB ms</th>
+              <th>/llms.txt</th>
+              <th>/.well-known/agent-card.json</th>
+              <th>/.well-known/mcp/server-card.json</th>
+              <th>/.well-known/x402</th>
+              <th>Payment Model &amp; Sample Tools</th>
             </tr>
           </thead>
           <tbody></tbody>
@@ -2384,6 +2745,13 @@ def render_html(snap: dict[str, Any], attestation_doc: Optional[dict[str, Any]] 
         if (m.nostr_kind) notes.push(`Nostr kind=${{m.nostr_kind}}`);
         if (m.x402Version) notes.push(`x402 v${{m.x402Version}}`);
         if (m.price_usd) notes.push(`$${{m.price_usd}} USDC`);
+        if (m.parity_with_x402_json !== undefined) notes.push(`x402_parity=${{m.parity_with_x402_json}}`);
+        if (m.resources_count !== undefined) notes.push(`${{m.resources_count}} x402 resources`);
+        if (m.trust_txt_valid !== undefined) notes.push(`trust_txt_valid=${{m.trust_txt_valid}}`);
+        if (m.verified_provider !== undefined) notes.push(`verified_provider=${{m.verified_provider}}`);
+        if (m.trust_score !== undefined && m.trust_score !== null) notes.push(`score=${{m.trust_score}}`);
+        if (m.uptime_30d_pct !== undefined && m.uptime_30d_pct !== null) notes.push(`uptime_30d=${{m.uptime_30d_pct}}%`);
+        if (m.listed_endpoints !== undefined && m.listed_endpoints !== null) notes.push(`${{m.listed_endpoints}} listed`);
         if (r.x402_header_present) notes.push('PAYMENT-REQUIRED hdr');
         return `
           <tr>
@@ -2393,6 +2761,39 @@ def render_html(snap: dict[str, Any], attestation_doc: Optional[dict[str, Any]] 
             <td class="num">${{r.ttfb_ms ?? '—'}}</td>
             <td class="wrap-cell">${{rails || '—'}}</td>
             <td class="wrap-cell">${{esc(notes.join(' · ') || r.error || r.content_type || 'ok')}}</td>
+          </tr>
+        `;
+      }}).join('');
+    }}
+
+    function renderFreeLandmarks() {{
+      const rows = DATA.free_mcp_a2a_landmarks || [];
+      const tbody = document.querySelector('#free-table tbody');
+      if (!tbody) return;
+      if (!rows.length) {{
+        tbody.innerHTML = '<tr><td colspan="9" style="color:var(--muted);">No free MCP+A2A landmarks recorded in this run yet.</td></tr>';
+        return;
+      }}
+      tbody.innerHTML = rows.map(r => {{
+        const m = r.meta || {{}};
+        const initSt = m.init_status === 200 ? '<span class="badge b-ok">init 200</span>' : `<span class="badge b-muted">init ${{esc(m.init_status ?? 'ERR')}}</span>`;
+        const toolsSt = m.tools_list_status === 200 ? `<span class="badge b-ok">tools/list 200 (${{m.tool_count ?? 0}})</span>` : statusBadge(r.status_code, r.outcome);
+        const llmsSt = m.llms_txt_status === 200 ? `<span class="badge b-ok">200 (${{((m.llms_txt_bytes||0)/1024).toFixed(1)}} KB)</span>` : `<span class="badge b-muted">${{esc(m.llms_txt_status ?? '—')}}</span>`;
+        const a2aSt = m.agent_card_status === 200 ? '<span class="badge b-ok">200</span>' : `<span class="badge b-muted">${{esc(m.agent_card_status ?? '—')}}</span>`;
+        const srvCardSt = m.server_card_status === 200 ? '<span class="badge b-ok">200</span>' : `<span class="badge b-muted">${{esc(m.server_card_status ?? '—')}}</span>`;
+        const x402St = m.x402_detected ? '<span class="badge b-402">x402</span>' : `<span class="badge b-muted">${{esc(m.well_known_x402_status ?? '404')}} (non-x402)</span>`;
+        const toolsSample = (m.sample_tools || []).slice(0, 5).join(', ');
+        return `
+          <tr>
+            <td class="wrap-cell"><strong>${{esc(r.name)}}</strong><div style="color:var(--muted);font-size:11px;" class="url-cell"><a href="${{esc(r.url)}}" target="_blank" rel="noopener">${{esc(r.url)}}</a></div></td>
+            <td class="wrap-cell"><code>${{esc(m.server_id || m.server_name || '—')}}</code><div style="color:var(--muted);font-size:11px;">v${{esc(m.version || '?')}} &middot; ${{esc(m.protocol_version || '?')}}</div></td>
+            <td>${{initSt}} ${{toolsSt}}</td>
+            <td class="num">${{r.ttfb_ms ?? '—'}}</td>
+            <td>${{llmsSt}}</td>
+            <td>${{a2aSt}}</td>
+            <td>${{srvCardSt}}</td>
+            <td>${{x402St}}</td>
+            <td class="wrap-cell"><span class="badge b-ok">${{esc(m.payment_model || 'free / zero-auth')}}</span>${{toolsSample ? `<div style="color:var(--muted);font-size:11px;margin-top:2px;">tools: ${{esc(toolsSample)}}</div>` : ''}}</td>
           </tr>
         `;
       }}).join('');
@@ -2456,6 +2857,7 @@ def render_html(snap: dict[str, Any], attestation_doc: Optional[dict[str, Any]] 
     renderMcpTable();
     renderNostr();
     renderHybrid();
+    renderFreeLandmarks();
     renderHubs();
     renderHistory();
     updateRelAge();
@@ -2479,6 +2881,7 @@ def build(db_path: Path, out_dir: Path) -> None:
     )
     atlas_digest = atlas_attest.file_digest(atlas_json_path)
     (out_dir / "report-2026-12-07.md").write_text(render_report_md(snap), encoding="utf-8")
+    (out_dir / "report-002.md").write_text(render_report_002_md(), encoding="utf-8")
     (out_dir / "llms.txt").write_text(render_llms_txt(snap, atlas_digest=atlas_digest), encoding="utf-8")
 
     attestation_doc = atlas_attest.create_attestation(out_dir, snap)
@@ -2489,6 +2892,7 @@ def build(db_path: Path, out_dir: Path) -> None:
 
     (out_dir / "index.html").write_text(render_html(snap, attestation_doc=attestation_doc), encoding="utf-8")
     (out_dir / "report-2026-12-07.html").write_text(render_report_html(snap), encoding="utf-8")
+    (out_dir / "report-002.html").write_text(render_report_002_html(snap), encoding="utf-8")
     print(
         json.dumps(
             {
@@ -2504,6 +2908,8 @@ def build(db_path: Path, out_dir: Path) -> None:
                     "llms.txt",
                     "report-2026-12-07.html",
                     "report-2026-12-07.md",
+                    "report-002.html",
+                    "report-002.md",
                 ],
             },
             indent=2,

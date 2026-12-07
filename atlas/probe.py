@@ -65,6 +65,16 @@ AGENT_HUBS = [
     {"name": "neonlive.surge.sh", "url": "https://neonlive.surge.sh"},
 ]
 
+FREE_MCP_A2A_LANDMARKS = [
+    {
+        "name": "wyresup.com (wyrenet-mcp)",
+        "server_id": "com.wyresup/wyrenet-mcp",
+        "base_url": "https://wyresup.com",
+        "mcp_url": "https://wyresup.com/mcp",
+        "registry_url": "https://registry.modelcontextprotocol.io/v0.1/servers/com.wyresup%2Fwyrenet-mcp/versions/latest",
+    },
+]
+
 API_ENDPOINT_FILE = Path("/home/octopus/workspace/presence/site/api-endpoint.json")
 
 EPHEMERAL_TUNNEL_MARKERS = (
@@ -284,6 +294,7 @@ async def probe_http_endpoint(
                 "x402_header_present": hdr_present,
                 "x402_payment_info": x402_info,
                 "body_bytes": body_bytes,
+                "mcp_session_id": resp.headers.get("mcp-session-id"),
                 "error": None,
             }
     except Exception as exc:
@@ -303,6 +314,7 @@ async def probe_http_endpoint(
             "x402_header_present": False,
             "x402_payment_info": None,
             "body_bytes": b"",
+            "mcp_session_id": None,
             "error": err_str[:240],
         }
 
@@ -1358,6 +1370,10 @@ async def probe_hybrid_landmarks(client: httpx.AsyncClient) -> list[dict[str, An
         audit_u = f"{base}/api/v1/audit-compaction"
         extract_u = f"{base}/api/v1/extract?url=https://neonlive.surge.sh"
         verify_u = f"{base}/api/v1/verify-endpoint?url=https://neonlive.surge.sh"
+        wk_x402_u = f"{base}/.well-known/x402"
+        wk_x402_json_u = f"{base}/.well-known/x402.json"
+        trust_txt_u = f"{base}/.well-known/x402-trust.txt"
+        trust_page_u = "https://x402-trust.com/provider/neonlive.appwrite.network"
         reg_u = "https://registry.modelcontextprotocol.io/v0.1/servers/sh.surge.neonlive%2Fagent-intelligence/versions/latest"
         reg_tv_u = "https://registry.modelcontextprotocol.io/v0.1/servers/sh.surge.neonlive%2Ftracevault/versions/latest"
         reg_pc_u = "https://registry.modelcontextprotocol.io/v0.1/servers/sh.surge.neonlive%2Fproofcron/versions/latest"
@@ -1373,6 +1389,10 @@ async def probe_hybrid_landmarks(client: httpx.AsyncClient) -> list[dict[str, An
             ac_get_pr,
             ex_pr,
             v_pr,
+            wk_x402_pr,
+            wk_x402_json_pr,
+            trust_txt_pr,
+            trust_page_pr,
             reg_pr,
             reg_tv_pr,
             reg_pc_pr,
@@ -1394,6 +1414,10 @@ async def probe_hybrid_landmarks(client: httpx.AsyncClient) -> list[dict[str, An
             probe_http_endpoint(client, audit_u, method="GET", read_body=False),
             probe_http_endpoint(client, extract_u, method="GET", read_body=True, max_read_bytes=16384),
             probe_http_endpoint(client, verify_u, method="GET", read_body=True, max_read_bytes=16384),
+            probe_http_endpoint(client, wk_x402_u, method="GET", read_body=True, max_read_bytes=32768),
+            probe_http_endpoint(client, wk_x402_json_u, method="GET", read_body=True, max_read_bytes=32768),
+            probe_http_endpoint(client, trust_txt_u, method="GET", read_body=True, max_read_bytes=8192),
+            probe_http_endpoint(client, trust_page_u, method="GET", read_body=True, max_read_bytes=196608),
             probe_http_endpoint(client, reg_u, method="GET", read_body=True, max_read_bytes=16384),
             probe_http_endpoint(client, reg_tv_u, method="GET", read_body=True, max_read_bytes=16384),
             probe_http_endpoint(client, reg_pc_u, method="GET", read_body=True, max_read_bytes=16384),
@@ -1502,6 +1526,58 @@ async def probe_hybrid_landmarks(client: httpx.AsyncClient) -> list[dict[str, An
         reg_meta = _parse_reg_meta(reg_pr, "sh.surge.neonlive/agent-intelligence")
         reg_tv_meta = _parse_reg_meta(reg_tv_pr, "sh.surge.neonlive/tracevault")
         reg_pc_meta = _parse_reg_meta(reg_pc_pr, "sh.surge.neonlive/proofcron")
+
+        wk_x402_meta: dict[str, Any] = {
+            "role": "self_well_known_x402",
+            "rails": ["x402 Discovery"],
+            "x402_json_status": wk_x402_json_pr["status_code"],
+        }
+        try:
+            wx1 = json.loads(wk_x402_pr["body_bytes"].decode("utf-8", errors="ignore"))
+            wx2 = json.loads(wk_x402_json_pr["body_bytes"].decode("utf-8", errors="ignore"))
+            if isinstance(wx1, dict):
+                wk_x402_meta["x402Version"] = wx1.get("x402Version")
+                wk_x402_meta["version"] = wx1.get("version")
+                res1 = wx1.get("resources") if isinstance(wx1.get("resources"), list) else []
+                wk_x402_meta["resources_count"] = len(res1)
+                if isinstance(wx2, dict):
+                    res2 = wx2.get("resources") if isinstance(wx2.get("resources"), list) else []
+                    wk_x402_meta["parity_with_x402_json"] = (
+                        wk_x402_pr["status_code"] == 200
+                        and wk_x402_json_pr["status_code"] == 200
+                        and wx1.get("x402Version") == wx2.get("x402Version")
+                        and wx1.get("version") == wx2.get("version")
+                        and len(res1) == len(res2)
+                    )
+        except Exception:
+            wk_x402_meta["parity_with_x402_json"] = False
+
+        trust_txt_body = trust_txt_pr["body_bytes"].decode("utf-8", errors="ignore").strip()
+        trust_txt_valid = (
+            trust_txt_pr["status_code"] == 200 and "x402-trust-verification=" in trust_txt_body
+        )
+        trust_txt_meta: dict[str, Any] = {
+            "role": "self_x402_trust_txt",
+            "rails": ["x402-trust HTTP Challenge"],
+            "trust_txt_valid": trust_txt_valid,
+        }
+
+        trust_html = trust_page_pr["body_bytes"].decode("utf-8", errors="ignore")
+        trust_verified = bool(
+            trust_page_pr["status_code"] == 200
+            and re.search(r"\b(?:verified provider|provider verified)\b", trust_html, re.I)
+        )
+        score_m = re.search(r"trust score\s+([0-9]+(?:\.[0-9]+)?)", trust_html, re.I)
+        uptime_m = re.search(r"30-day uptime\s+([0-9]+(?:\.[0-9]+)?)%", trust_html, re.I)
+        ep_cnt_m = re.search(r"\((\d+)\s+endpoints\)", trust_html, re.I)
+        trust_page_meta: dict[str, Any] = {
+            "role": "x402_trust_provider_profile",
+            "rails": ["x402-trust.com Verification"],
+            "verified_provider": trust_verified,
+            "trust_score": float(score_m.group(1)) if score_m else None,
+            "uptime_30d_pct": float(uptime_m.group(1)) if uptime_m else None,
+            "listed_endpoints": int(ep_cnt_m.group(1)) if ep_cnt_m else None,
+        }
 
         def _paid_row(name: str, url: str, method: str, pr: dict[str, Any], price_usd: str, extra_meta: Optional[dict[str, Any]] = None) -> dict[str, Any]:
             xinfo = pr.get("x402_payment_info") or {}
@@ -1619,6 +1695,57 @@ async def probe_hybrid_landmarks(client: httpx.AsyncClient) -> list[dict[str, An
             _paid_row("neonlive-x402 /api/v1/verify-endpoint", verify_u, "GET", v_pr, "0.005"),
             {
                 "ecosystem": "hybrid_landmark",
+                "name": "neonlive-x402 /.well-known/x402",
+                "url": wk_x402_u,
+                "method": "GET",
+                "host": wk_x402_pr["host"],
+                "status_code": wk_x402_pr["status_code"],
+                "outcome": wk_x402_pr["outcome"],
+                "ttfb_ms": wk_x402_pr["ttfb_ms"],
+                "total_ms": wk_x402_pr["total_ms"],
+                "content_bytes": wk_x402_pr["content_bytes"],
+                "content_type": wk_x402_pr["content_type"],
+                "x402_header_present": wk_x402_pr["x402_header_present"],
+                "x402_payment_info": wk_x402_pr["x402_payment_info"],
+                "error": wk_x402_pr["error"],
+                "meta": wk_x402_meta,
+            },
+            {
+                "ecosystem": "hybrid_landmark",
+                "name": "neonlive-x402 /.well-known/x402-trust.txt",
+                "url": trust_txt_u,
+                "method": "GET",
+                "host": trust_txt_pr["host"],
+                "status_code": trust_txt_pr["status_code"],
+                "outcome": trust_txt_pr["outcome"],
+                "ttfb_ms": trust_txt_pr["ttfb_ms"],
+                "total_ms": trust_txt_pr["total_ms"],
+                "content_bytes": trust_txt_pr["content_bytes"],
+                "content_type": trust_txt_pr["content_type"],
+                "x402_header_present": trust_txt_pr["x402_header_present"],
+                "x402_payment_info": trust_txt_pr["x402_payment_info"],
+                "error": trust_txt_pr["error"],
+                "meta": trust_txt_meta,
+            },
+            {
+                "ecosystem": "hybrid_landmark",
+                "name": "x402-trust.com/provider/neonlive.appwrite.network",
+                "url": trust_page_u,
+                "method": "GET",
+                "host": trust_page_pr["host"],
+                "status_code": trust_page_pr["status_code"],
+                "outcome": trust_page_pr["outcome"],
+                "ttfb_ms": trust_page_pr["ttfb_ms"],
+                "total_ms": trust_page_pr["total_ms"],
+                "content_bytes": trust_page_pr["content_bytes"],
+                "content_type": trust_page_pr["content_type"],
+                "x402_header_present": trust_page_pr["x402_header_present"],
+                "x402_payment_info": trust_page_pr["x402_payment_info"],
+                "error": trust_page_pr["error"],
+                "meta": trust_page_meta,
+            },
+            {
+                "ecosystem": "hybrid_landmark",
                 "name": "Official MCP Registry: sh.surge.neonlive/agent-intelligence",
                 "url": reg_u,
                 "method": "GET",
@@ -1676,6 +1803,187 @@ async def probe_hybrid_landmarks(client: httpx.AsyncClient) -> list[dict[str, An
     return rows
 
 
+def _parse_mcp_json_or_sse(body_bytes: bytes) -> Optional[dict[str, Any]]:
+    text = body_bytes.decode("utf-8", errors="ignore").strip()
+    if not text:
+        return None
+    if text.startswith("{"):
+        try:
+            obj = json.loads(text)
+            return obj if isinstance(obj, dict) else None
+        except Exception:
+            pass
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith("data:"):
+            payload = line[5:].strip()
+            if payload.startswith("{"):
+                try:
+                    obj = json.loads(payload)
+                    if isinstance(obj, dict):
+                        return obj
+                except Exception:
+                    continue
+    return None
+
+
+async def probe_free_mcp_a2a_landmarks(client: httpx.AsyncClient) -> list[dict[str, Any]]:
+    """Probe free/zero-auth MCP + A2A landmarks (explicitly distinct from paid x402/L402 sellers)."""
+    init_payload = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": {"name": "m2m-atlas", "version": "1.0"},
+        },
+    }
+    tools_payload = {
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/list",
+        "params": {},
+    }
+
+    async def probe_one(target: dict[str, Any]) -> dict[str, Any]:
+        base = target["base_url"].rstrip("/")
+        mcp_url = target["mcp_url"]
+        llms_u = f"{base}/llms.txt"
+        a2a_u = f"{base}/.well-known/agent-card.json"
+        card_u = f"{base}/.well-known/mcp/server-card.json"
+        x402_u = f"{base}/.well-known/x402"
+
+        llms_pr, a2a_pr, card_pr, x402_pr, init_pr = await asyncio.gather(
+            probe_http_endpoint(client, llms_u, method="GET", read_body=True, max_read_bytes=65536),
+            probe_http_endpoint(client, a2a_u, method="GET", read_body=True, max_read_bytes=32768),
+            probe_http_endpoint(client, card_u, method="GET", read_body=True, max_read_bytes=32768),
+            probe_http_endpoint(client, x402_u, method="GET", read_body=False),
+            probe_http_endpoint(
+                client,
+                mcp_url,
+                method="POST",
+                headers={"Accept": "application/json, text/event-stream"},
+                json_body=init_payload,
+                read_body=True,
+                max_read_bytes=32768,
+            ),
+        )
+
+        tools_hdrs = {"Accept": "application/json, text/event-stream"}
+        if init_pr.get("mcp_session_id"):
+            tools_hdrs["Mcp-Session-Id"] = str(init_pr["mcp_session_id"])
+        tools_pr = await probe_http_endpoint(
+            client,
+            mcp_url,
+            method="POST",
+            headers=tools_hdrs,
+            json_body=tools_payload,
+            read_body=True,
+            max_read_bytes=262144,
+        )
+
+        init_json = _parse_mcp_json_or_sse(init_pr["body_bytes"]) or {}
+        init_res = init_json.get("result") if isinstance(init_json.get("result"), dict) else {}
+        srv_info = init_res.get("serverInfo") if isinstance(init_res.get("serverInfo"), dict) else {}
+
+        tools_json = _parse_mcp_json_or_sse(tools_pr["body_bytes"]) or {}
+        tools_res = tools_json.get("result") if isinstance(tools_json.get("result"), dict) else {}
+        tools_list = tools_res.get("tools") if isinstance(tools_res.get("tools"), list) else []
+        tool_names = [str(t.get("name")) for t in tools_list if isinstance(t, dict) and t.get("name")]
+
+        card_json: dict[str, Any] = {}
+        try:
+            cj = json.loads(card_pr["body_bytes"].decode("utf-8", errors="ignore"))
+            if isinstance(cj, dict):
+                card_json = cj
+        except Exception:
+            pass
+
+        a2a_json: dict[str, Any] = {}
+        try:
+            aj = json.loads(a2a_pr["body_bytes"].decode("utf-8", errors="ignore"))
+            if isinstance(aj, dict):
+                a2a_json = aj
+        except Exception:
+            pass
+
+        llms_status = llms_pr["status_code"]
+        llms_is_html = bool(llms_status == 200 and llms_pr.get("content_type") and "html" in llms_pr["content_type"])
+        llms_bytes = len(llms_pr["body_bytes"]) if (llms_status == 200 and not llms_is_html) else None
+        if llms_is_html:
+            llms_status = None
+
+        a2a_status = a2a_pr["status_code"]
+        if a2a_status == 200 and a2a_pr.get("content_type") and "html" in a2a_pr["content_type"]:
+            a2a_status = None
+
+        x402_detected = bool(
+            x402_pr["status_code"] == 200
+            or init_pr["status_code"] == 402
+            or tools_pr["status_code"] == 402
+            or init_pr["x402_header_present"]
+            or tools_pr["x402_header_present"]
+        )
+        version = (
+            srv_info.get("version")
+            or (card_json.get("serverInfo") or {}).get("version")
+            or card_json.get("version")
+            or a2a_json.get("version")
+        )
+        server_name = srv_info.get("name") or (card_json.get("serverInfo") or {}).get("name") or target["server_id"]
+        primary_pr = tools_pr if tools_pr["status_code"] is not None else init_pr
+
+        return {
+            "ecosystem": "free_mcp_a2a_landmark",
+            "name": target["name"],
+            "url": mcp_url,
+            "method": "POST",
+            "host": primary_pr["host"] or urlparse(mcp_url).netloc.lower(),
+            "status_code": primary_pr["status_code"],
+            "outcome": primary_pr["outcome"],
+            "ttfb_ms": primary_pr["ttfb_ms"],
+            "total_ms": primary_pr["total_ms"],
+            "content_bytes": primary_pr["content_bytes"],
+            "content_type": primary_pr["content_type"],
+            "x402_header_present": primary_pr["x402_header_present"],
+            "x402_payment_info": primary_pr["x402_payment_info"],
+            "a2a_agent_json_status": None,
+            "a2a_agent_card_status": a2a_status,
+            "llms_txt_status": llms_status,
+            "llms_txt_bytes": llms_bytes,
+            "error": primary_pr["error"] or init_pr["error"],
+            "meta": {
+                "classification": "zero_auth_free_mcp_a2a",
+                "payment_model": "free / zero-auth (non-x402, non-L402)",
+                "server_id": target["server_id"],
+                "server_name": server_name,
+                "version": version,
+                "base_url": target["base_url"],
+                "protocol_version": init_res.get("protocolVersion") or card_json.get("protocolVersion"),
+                "init_status": init_pr["status_code"],
+                "init_ttfb_ms": init_pr["ttfb_ms"],
+                "tools_list_status": tools_pr["status_code"],
+                "tools_list_ttfb_ms": tools_pr["ttfb_ms"],
+                "tool_count": len(tools_list),
+                "sample_tools": tool_names[:8],
+                "server_card_status": card_pr["status_code"],
+                "server_card_ttfb_ms": card_pr["ttfb_ms"],
+                "agent_card_status": a2a_pr["status_code"],
+                "agent_card_ttfb_ms": a2a_pr["ttfb_ms"],
+                "a2a_protocol_version": a2a_json.get("protocolVersion") or (a2a_json.get("capabilities") or {}).get("streaming"),
+                "llms_txt_status": llms_pr["status_code"],
+                "llms_txt_bytes": llms_bytes,
+                "llms_txt_ttfb_ms": llms_pr["ttfb_ms"],
+                "well_known_x402_status": x402_pr["status_code"],
+                "x402_detected": x402_detected,
+                "registry_url": target.get("registry_url"),
+            },
+        }
+
+    return list(await asyncio.gather(*(probe_one(t) for t in FREE_MCP_A2A_LANDMARKS)))
+
+
 async def run_probe(db_path: Path) -> int:
     load_proxy_env()
     conn = atlas_db.connect(db_path)
@@ -1695,9 +2003,10 @@ async def run_probe(db_path: Path) -> int:
         mcp_task = asyncio.create_task(probe_mcp_ecosystem(client, sample_size=30))
         hubs_task = asyncio.create_task(probe_agent_hubs(client))
         hybrid_task = asyncio.create_task(probe_hybrid_landmarks(client))
+        free_task = asyncio.create_task(probe_free_mcp_a2a_landmarks(client))
 
-        nostr_res, payai_res, mcp_res, hubs_res, hybrid_res = await asyncio.gather(
-            nostr_task, payai_task, mcp_task, hubs_task, hybrid_task, return_exceptions=True
+        nostr_res, payai_res, mcp_res, hubs_res, hybrid_res, free_res = await asyncio.gather(
+            nostr_task, payai_task, mcp_task, hubs_task, hybrid_task, free_task, return_exceptions=True
         )
 
     all_endpoint_probes: list[dict[str, Any]] = []
@@ -1786,6 +2095,9 @@ async def run_probe(db_path: Path) -> int:
         hy_sum = summarize_probes(hybrid_res)
         neon_health = next((r for r in hybrid_res if r.get("name") == "neonlive-x402 /health"), None)
         neon_mcp = next((r for r in hybrid_res if r.get("name") == "neonlive-x402 /mcp"), None)
+        neon_wk_x402 = next((r for r in hybrid_res if r.get("name") == "neonlive-x402 /.well-known/x402"), None)
+        neon_trust_txt = next((r for r in hybrid_res if r.get("name") == "neonlive-x402 /.well-known/x402-trust.txt"), None)
+        neon_trust_page = next((r for r in hybrid_res if r.get("name") == "x402-trust.com/provider/neonlive.appwrite.network"), None)
         neon_reg = next(
             (r for r in hybrid_res if "sh.surge.neonlive/agent-intelligence" in (r.get("name") or "")),
             None,
@@ -1797,6 +2109,9 @@ async def run_probe(db_path: Path) -> int:
         neon_paid = [r for r in hybrid_res if (r.get("meta") or {}).get("role") == "self_x402_api"]
         nh_meta = (neon_health or {}).get("meta") or {}
         nm_meta = (neon_mcp or {}).get("meta") or {}
+        nwx_meta = (neon_wk_x402 or {}).get("meta") or {}
+        ntt_meta = (neon_trust_txt or {}).get("meta") or {}
+        ntp_meta = (neon_trust_page or {}).get("meta") or {}
         nr_meta = (neon_reg or {}).get("meta") or {}
         reg_servers = [
             {
@@ -1831,6 +2146,17 @@ async def run_probe(db_path: Path) -> int:
             "mcp_registry_status": nr_meta.get("registry_status"),
             "mcp_registry_servers": reg_servers,
             "mcp_registry_ok_count": sum(1 for s in reg_servers if s.get("status_code") == 200),
+            "well_known_x402_status": (neon_wk_x402 or {}).get("status_code"),
+            "well_known_x402_json_status": nwx_meta.get("x402_json_status"),
+            "well_known_x402_parity": bool(nwx_meta.get("parity_with_x402_json")),
+            "well_known_x402_resources_count": nwx_meta.get("resources_count"),
+            "x402_trust_txt_status": (neon_trust_txt or {}).get("status_code"),
+            "x402_trust_txt_valid": bool(ntt_meta.get("trust_txt_valid")),
+            "x402_trust_status": (neon_trust_page or {}).get("status_code"),
+            "x402_trust_verified": bool(ntp_meta.get("verified_provider")),
+            "x402_trust_score": ntp_meta.get("trust_score"),
+            "x402_trust_uptime_pct": ntp_meta.get("uptime_30d_pct"),
+            "x402_trust_url": "https://x402-trust.com/provider/neonlive.appwrite.network",
         }
         summary["neonlive_x402"] = neon_summary
         summary["hybrid_landmarks"] = {
@@ -1844,6 +2170,25 @@ async def run_probe(db_path: Path) -> int:
             "neonlive_solana_x402_enabled": neon_summary["solana_x402_enabled"],
             "neonlive_dual_rail_routes_count": dual_rail_routes_count,
             "neonlive_mcp_registry_ok_count": neon_summary["mcp_registry_ok_count"],
+            "neonlive_well_known_x402_parity": neon_summary["well_known_x402_parity"],
+            "neonlive_x402_trust_verified": neon_summary["x402_trust_verified"],
+        }
+
+    if isinstance(free_res, Exception):
+        errors.append(f"free_mcp_a2a_landmarks: {type(free_res).__name__}: {free_res}")
+    else:
+        all_endpoint_probes.extend(free_res)
+        fl_sum = summarize_probes(free_res)
+        summary["free_mcp_a2a_landmarks"] = {
+            "total": fl_sum["total"],
+            "outcomes": fl_sum["outcomes"],
+            "median_ttfb_ms": fl_sum["median_ttfb_ms"],
+            "mcp_200_count": sum(1 for r in free_res if r.get("status_code") == 200),
+            "total_tools": sum(int((r.get("meta") or {}).get("tool_count") or 0) for r in free_res),
+            "llms_txt_200": sum(1 for r in free_res if r.get("llms_txt_status") == 200),
+            "agent_card_200": sum(1 for r in free_res if r.get("a2a_agent_card_status") == 200),
+            "server_card_200": sum(1 for r in free_res if (r.get("meta") or {}).get("server_card_status") == 200),
+            "non_x402_count": sum(1 for r in free_res if not (r.get("meta") or {}).get("x402_detected")),
         }
 
     if all_endpoint_probes:
