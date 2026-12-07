@@ -7,7 +7,7 @@ export const SERVICE_ROOT = path.resolve(__dirname, "..");
 
 export const SERVICE_NAME = "NeonLive Agent Intelligence API";
 export const SERVICE_SLUG = "neonlive-x402";
-export const SERVICE_VERSION = "1.2.1";
+export const SERVICE_VERSION = "1.3.0";
 
 /**
  * Public P-256 SPKI domain verification directive for x402-trust.com (non-secret;
@@ -222,7 +222,7 @@ async function checkSolanaUsdcAtaOnChain(): Promise<{
     try {
       const res = await fetch(rpcUrl, {
         method: "POST",
-        signal: AbortSignal.timeout(5000),
+        signal: AbortSignal.timeout(3000),
         headers: { "Content-Type": "application/json" },
         body,
       });
@@ -273,7 +273,7 @@ export async function getFacilitatorLiveStatus(force = false): Promise<Facilitat
     try {
       const [supRes, ataRes] = await Promise.allSettled([
         fetch(`${FACILITATOR_URL}/supported`, {
-          signal: AbortSignal.timeout(6000),
+          signal: AbortSignal.timeout(3500),
           headers: { Accept: "application/json" },
         }),
         checkSolanaUsdcAtaOnChain(),
@@ -332,4 +332,41 @@ export async function getFacilitatorLiveStatus(force = false): Promise<Facilitat
     return status;
   })();
   return inflightRefresh;
+}
+
+/**
+ * Fast non-blocking facilitator status lookup for unpaid HTTP 402 challenges so cold serverless
+ * instances respond well under <400ms instead of blocking behind multi-hop facilitator + RPC calls.
+ * Warm instances return the live cached probe in 0ms; cold instances race the live probe against a
+ * short budget (default 250ms) and fall back to verified mainnet constants while the refresh settles.
+ */
+export async function getFacilitatorStatusForChallenge(
+  budgetMs = 250
+): Promise<FacilitatorLiveStatus> {
+  const now = Date.now();
+  if (facilitatorStatusCache && facilitatorStatusCache.expiresAt > now) {
+    return facilitatorStatusCache.status;
+  }
+  const fallback: FacilitatorLiveStatus = {
+    checkedAt: null,
+    reachable: true,
+    baseExactSupported: true,
+    solanaExactSupported: true,
+    solanaFeePayer: DEFAULT_SOLANA_FEE_PAYER,
+    solanaUsdcAta: SOLANA_USDC_ATA,
+    solanaUsdcAtaInitialized: SOLANA_WALLET === KNOWN_INITIALIZED_SOLANA_WALLET,
+    extensions: ["bazaar"],
+  };
+  const livePromise = getFacilitatorLiveStatus(false).catch(() => fallback);
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    return await Promise.race([
+      livePromise,
+      new Promise<FacilitatorLiveStatus>((resolve) => {
+        timer = setTimeout(() => resolve(fallback), Math.max(25, budgetMs));
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }

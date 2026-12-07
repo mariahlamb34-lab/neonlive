@@ -1,4 +1,4 @@
-# NeonLive x402 Paid Agent Intelligence API (`v1.2.1`) — Operational Runbook
+# NeonLive x402 Paid Agent Intelligence API (`v1.3.0`) — Operational Runbook
 
 ## 1. Overview & Live Discovery Coordinates
 
@@ -23,11 +23,12 @@
 | `eip155:8453` / `base` | `0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913` | `0x97909C29c73F373DB97219b523137895E58bEBb9` | **Active (`accepts[0]`)** — `$0.00` seller gas via EIP-3009 `transferWithAuthorization` |
 | `solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp` / `solana` | `EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v` | `JiqN3jgac6Ks2FBikd6Zk2svgBfQ9xFzrx7m2oduQBq` | **Active (`accepts[1]`, `ENABLE_SOLANA_X402=true`)** — USDC ATA `HE46wR7ZxCE7HPWxy5RMqiAJEPhzfioobcxpgXmAdzHS` initialized on-chain (finalized slot `478431518`) |
 
-## 3. Endpoints & Pricing (`v1.2.1`)
+## 3. Endpoints & Pricing (`v1.3.0`)
 
 ### Free Discovery & Health Endpoints (`HTTP 200`)
 - `GET /` — HTML human landing page or signed machine-readable JSON reference (`Accept: application/json`)
-- `GET /health` — Signed live service status, uptime, `paid_routes_count: 5`, Ed25519 receipt metadata, facilitator reachability, and network readiness
+- `GET /health` — Signed live service status, uptime, `paid_routes_count: 6`, Ed25519 receipt metadata, facilitator reachability, and network readiness
+- `GET /api/v1/preview` & `GET /api/v1/preview/{slug}` — Free (`$0`, `<10ms`, zero upstream calls, `sample: true`) realistic signed sample outputs for all 6 paid routes (`preflight`, `token-risk`, `wallet-intel`, `audit-compaction`, `extract`, `verify-endpoint`)
 - `GET /llms.txt` — Agent-readable service & pricing directory
 - `GET /.well-known/x402.json` & `GET /.well-known/x402` — Signed complete x402 v2 resource & Bazaar schema manifest (plus extensionless crawler alias)
 - `GET /.well-known/receipt-key.json` — Signed Ed25519 public key + 5-line Node & Python offline receipt verification snippets
@@ -35,20 +36,22 @@
 - `GET /robots.txt`, `GET /favicon.ico` (`204`), `GET /.well-known/security.txt` — Crawler & security metadata routes
 - `GET /.well-known/lordevo-claim.json` & `GET /.well-known/x402-trust.txt` — Directory domain verification hooks (`LORDEVO_CLAIM_JSON`/`LORDEVO_CLAIM_TOKEN`; `X402_TRUST_VERIFICATION`/`X402_TRUST_TXT` with default public P-256 SPKI verification directive)
 - `GET /openapi.json` — OpenAPI 3.1.0 specification
-- `GET /mcp` & `POST /mcp` — Streamable-HTTP MCP server (`5` tools including `verify_execution_receipt`)
+- `GET /mcp` & `POST /mcp` — Streamable-HTTP MCP server (`6` tools including `preview_x402_sample` and `verify_execution_receipt`)
 
 ### Paid x402 Endpoints (`HTTP 402` unpaid -> `/verify` -> execute -> `/settle` -> `HTTP 200` + Ed25519 `receipt`)
-1. `GET /api/v1/token-risk?chain=base|solana&address=<addr>` — **`$0.01 USDC` (`10000` atomic)**
-   - **Base:** Live JSON-RPC bytecode size, EIP-1967/1822/1167 proxy slots, ERC-20 metadata/owner, Sourcify v2 verification, GoPlus security flags, and DexScreener liquidity.
-   - **Solana:** Live JSON-RPC SPL Token / Token-2022 authorities, supply, decimals, extension inspection, top-10 holder concentration, RugCheck summary, and DexScreener liquidity.
-2. `GET /api/v1/wallet-intel?chain=base|solana&address=<wallet_or_ens_or_basename>` — **`$0.005 USDC` (`5000` atomic)**
-   - **Base:** Exact block-anchored ETH + ERC-20 (`USDC`, `WETH`, `cbBTC`, `EURC`, `AERO`) balances, nonce, pure-TS EIP-137 `.eth` / `.base.eth` resolution, EOA vs EIP-7702 vs EIP-1967 smart-wallet classification, x402 buyer readiness, and hygiene flags.
-   - **Solana:** Exact slot-anchored SOL + SPL Token / Token-2022 portfolio, USDC ATA existence & x402 buyer readiness, recent signature activity, and hygiene flags.
-3. `POST /api/v1/audit-compaction` (`{"raw_events": ..., "summary": "...", "check_claims": true, "strict_claims": true}`) — **`$0.005 USDC` (`5000` atomic)**
+1. `GET /api/v1/preflight?url=<x402_url>&wallet=<addr>` — **`$0.003 USDC` (`3000` atomic)**
+   - Single-call pre-payment x402 endpoint safety & US Treasury OFAC SDN wallet/domain screening (`url` and/or `wallet` required). Returns decisive `verdict` (`PASS` | `CAUTION` | `BLOCK`), `safe_to_pay`, 1-sentence `summary`, TLS/SSRF/x402/Bazaar check, extracted `payTo` screening, and Ed25519 receipt.
+2. `GET /api/v1/token-risk?chain=base|solana&address=<addr>` — **`$0.01 USDC` (`10000` atomic)**
+   - **Base:** Live JSON-RPC bytecode size, EIP-1967/1822/1167 proxy slots, ERC-20 metadata/owner, Sourcify v2 verification, GoPlus security flags, DexScreener liquidity, decisive `verdict`, `can_trade`, `summary`, and 60s TTL cache.
+   - **Solana:** Live JSON-RPC SPL Token / Token-2022 authorities, supply, decimals, extension inspection, top-10 holder concentration, RugCheck summary, DexScreener liquidity, decisive `verdict`, `can_trade`, `summary`, and 60s TTL cache.
+3. `GET /api/v1/wallet-intel?chain=base|solana&address=<wallet_or_ens_or_basename>` — **`$0.005 USDC` (`5000` atomic)**
+   - **Base:** Exact block-anchored ETH + ERC-20 (`USDC`, `WETH`, `cbBTC`, `EURC`, `AERO`) balances, nonce, pure-TS EIP-137 `.eth` / `.base.eth` resolution, EOA vs EIP-7702 vs EIP-1967 smart-wallet classification, US Treasury OFAC SDN screening, decisive `verdict`/`summary`, x402 buyer readiness, and 60s TTL cache.
+   - **Solana:** Exact slot-anchored SOL + SPL Token / Token-2022 portfolio, USDC ATA existence & x402 buyer readiness, US Treasury OFAC SDN screening, decisive `verdict`/`summary`, recent signature activity, and 60s TTL cache.
+4. `POST /api/v1/audit-compaction` (`{"raw_events": ..., "summary": "...", "check_claims": true, "strict_claims": true}`) — **`$0.005 USDC` (`5000` atomic)**
    - Pure deterministic (`<15ms`, zero external calls, `512 KB` cap, secret-redacting) bidirectional context-compaction integrity & TraceVault v0.2.0 reverse claim-grounding auditor detecting dropped/truncated/mutated boundary facts AND unlogged positive completion claims (`verification_passed`, `change_applied`, `deployed_or_released`, `external_delivery`), returning `verdict`, `preservation_score`, `claims_checked`, `grounded_claims`, `ungrounded_claims`, and `pinned_prompt_block`.
-4. `GET /api/v1/extract?url=<https_url>` — **`$0.005 USDC` (`5000` atomic)**
+5. `GET /api/v1/extract?url=<https_url>` — **`$0.005 USDC` (`5000` atomic)**
    - Strictly SSRF-safe URL-to-GitHub-Flavored-Markdown extractor returning title, canonical URL, HTTP status, validated redirect chain, byte/word counts, origin `/llms.txt` check, and clean Markdown.
-5. `GET /api/v1/verify-endpoint?url=<https_url>` — **`$0.005 USDC` (`5000` atomic)**
+6. `GET /api/v1/verify-endpoint?url=<https_url>` — **`$0.005 USDC` (`5000` atomic)**
    - Strictly SSRF-safe live diagnostic probe for AI-agent endpoints (`x402`, `MCP`, `A2A`, `Nostr NIP-05/NIP-11`), reporting TLS validity, TTFB ms, discovery checks, parsed `402` x402 v1/v2 requirements, PayAI Bazaar schema validation, and warnings.
 
 ## 4. Ed25519 Signed Execution Receipts (`neonlive.receipt.v1`)

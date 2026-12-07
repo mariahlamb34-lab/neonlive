@@ -13,6 +13,7 @@ import {
   EVM_WALLET,
   FACILITATOR_URL,
   getFacilitatorLiveStatus,
+  getFacilitatorStatusForChallenge,
   isSolanaX402Enabled,
   PAYMENTS_LOG_PATH,
   resolvePublicBaseUrl,
@@ -62,6 +63,99 @@ function buildValidatedBazaarExtension(
 }
 
 export const PAID_ROUTES: Record<string, PaidRouteSpec> = {
+  "/api/v1/preflight": {
+    path: "/api/v1/preflight",
+    method: "GET",
+    priceUsd: "0.003",
+    amountAtomic: "3000",
+    summary:
+      "Pre-payment x402 endpoint safety & US Treasury OFAC SDN wallet/domain preflight (PASS/CAUTION/BLOCK)",
+    description:
+      "Single-call pre-payment safety gate for autonomous AI agents before spending USDC. Supply ?url=... and/or ?wallet=... (at least one required): probes TLS/SSRF safety, parses HTTP 402 x402 v1/v2 payment requirements and Bazaar schema, extracts payTo/feePayer addresses, and screens target domain + recipient/explicit wallets against the US Treasury OFAC SDN digital-currency sanctions list. Returns a decisive PASS/CAUTION/BLOCK verdict, 1-sentence summary, risk flags, and an Ed25519 signed execution receipt.",
+    tags: ["preflight", "safety", "ofac", "sanctions", "x402", "compliance", "verification"],
+    exampleQuery:
+      "url=https%3A%2F%2Fneonlive.appwrite.network%2Fapi%2Fv1%2Ftoken-risk&wallet=0x97909C29c73F373DB97219b523137895E58bEBb9",
+    bazaarExtensions: buildValidatedBazaarExtension("GET", {
+      input: {
+        url: "https://neonlive.appwrite.network/api/v1/token-risk",
+        wallet: "0x97909C29c73F373DB97219b523137895E58bEBb9",
+      },
+      inputSchema: {
+        properties: {
+          url: {
+            type: "string",
+            description:
+              "Optional public http:// or https:// x402 or agent endpoint URL to probe before paying (at least one of url or wallet required)",
+          },
+          wallet: {
+            type: "string",
+            description:
+              "Optional 0x EVM or base58 Solana wallet address to screen against US Treasury OFAC SDN sanctions (at least one of url or wallet required)",
+          },
+        },
+      },
+      output: {
+        example: {
+          ok: true,
+          verdict: "PASS",
+          safe_to_pay: true,
+          summary:
+            "PASS: Endpoint is x402-valid, TLS/SSRF-safe, and all screened addresses/domains are OFAC-clear.",
+          risk_score: 0,
+          sanctions_hit: false,
+          x402_valid: true,
+          pay_to_addresses: ["0x97909C29c73F373DB97219b523137895E58bEBb9"],
+          pay_to_screening: [
+            {
+              address: "0x97909C29c73F373DB97219b523137895E58bEBb9",
+              source: "endpoint_payto",
+              hit: false,
+              chain: "evm",
+              list_version: "US-Treasury-OFAC-SDN-2026-12-07",
+            },
+          ],
+          domain_screening: {
+            checked: true,
+            hit: false,
+            matched_value: null,
+            list_version: "US-Treasury-OFAC-SDN-2026-12-07",
+          },
+          risk_flags: [],
+          warnings: [],
+        },
+        schema: {
+          type: "object",
+          properties: {
+            ok: { type: "boolean" },
+            verdict: { type: "string", enum: ["PASS", "CAUTION", "BLOCK"] },
+            safe_to_pay: { type: "boolean" },
+            summary: { type: "string" },
+            risk_score: { type: "number" },
+            sanctions_hit: { type: "boolean" },
+            x402_valid: { type: ["boolean", "null"] },
+            pay_to_addresses: { type: "array" },
+            pay_to_screening: { type: "array" },
+            domain_screening: { type: ["object", "null"] },
+            risk_flags: { type: "array" },
+            warnings: { type: "array" },
+            endpoint_check: { type: ["object", "null"] },
+            receipt: { type: "object" },
+          },
+          required: [
+            "ok",
+            "verdict",
+            "safe_to_pay",
+            "summary",
+            "risk_score",
+            "sanctions_hit",
+            "pay_to_addresses",
+            "pay_to_screening",
+            "risk_flags",
+          ],
+        },
+      },
+    }),
+  },
   "/api/v1/token-risk": {
     path: "/api/v1/token-risk",
     method: "GET",
@@ -69,7 +163,7 @@ export const PAID_ROUTES: Record<string, PaidRouteSpec> = {
     amountAtomic: "10000",
     summary: "Real-time Base & Solana token/contract risk & security analyzer",
     description:
-      "Deterministic on-chain + public security API token risk analysis for Base (eip155:8453) and Solana Mainnet. Inspects contract bytecode, EIP-1967/1822/1167 proxy slots, ERC-20/SPL metadata, mint & freeze authorities, top-10 holder concentration, Sourcify verification, GoPlus security flags, RugCheck summary, and DexScreener liquidity. Includes an Ed25519 signed execution receipt.",
+      "Deterministic on-chain + public security API token risk analysis for Base (eip155:8453) and Solana Mainnet with decisive PASS/CAUTION/BLOCK verdict and summary. Inspects contract bytecode, EIP-1967/1822/1167 proxy slots, ERC-20/SPL metadata, mint & freeze authorities, top-10 holder concentration, Sourcify verification, GoPlus security flags, RugCheck summary, and DexScreener liquidity. Includes an Ed25519 signed execution receipt.",
     tags: ["security", "token-risk", "base", "solana", "defi", "smart-contracts"],
     exampleQuery: "chain=base&address=0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
     bazaarExtensions: buildValidatedBazaarExtension("GET", {
@@ -97,6 +191,11 @@ export const PAID_ROUTES: Record<string, PaidRouteSpec> = {
           chain: "base",
           network: "eip155:8453",
           address: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+          verdict: "PASS",
+          summary: "PASS: USDC (base) appears safe to trade (risk_score=10, ~$85,000,000 DEX liquidity).",
+          can_trade: true,
+          honeypot_risk: false,
+          liquidity_flag: "adequate",
           risk_score: 10,
           risk_level: "low",
           risk_flags: [
@@ -122,6 +221,11 @@ export const PAID_ROUTES: Record<string, PaidRouteSpec> = {
             chain: { type: "string", enum: ["base", "solana"] },
             network: { type: "string" },
             address: { type: "string" },
+            verdict: { type: "string", enum: ["PASS", "CAUTION", "BLOCK"] },
+            summary: { type: "string" },
+            can_trade: { type: "boolean" },
+            honeypot_risk: { type: ["boolean", "null"] },
+            liquidity_flag: { type: "string", enum: ["adequate", "low", "none", "unknown"] },
             risk_score: { type: "number" },
             risk_level: { type: "string", enum: ["low", "medium", "high", "critical"] },
             risk_flags: { type: "array" },
@@ -130,7 +234,19 @@ export const PAID_ROUTES: Record<string, PaidRouteSpec> = {
             sources: { type: "array" },
             receipt: { type: "object" },
           },
-          required: ["ok", "chain", "address", "risk_score", "risk_level", "risk_flags", "onchain", "sources"],
+          required: [
+            "ok",
+            "chain",
+            "address",
+            "verdict",
+            "summary",
+            "can_trade",
+            "risk_score",
+            "risk_level",
+            "risk_flags",
+            "onchain",
+            "sources",
+          ],
         },
       },
     }),
@@ -254,8 +370,8 @@ export const PAID_ROUTES: Record<string, PaidRouteSpec> = {
     amountAtomic: "5000",
     summary: "Block/slot-pinned Base & Solana wallet balances, holdings & x402 readiness",
     description:
-      "Pre-flight wallet & counterparty intelligence for Base (eip155:8453, supporting 0x addresses plus .eth and .base.eth names) and Solana Mainnet. Cites exact block height/timestamp or Solana slot, native ETH/SOL & USDC balances, liquid ERC-20/SPL holdings, EOA vs EIP-7702 vs EIP-1967 smart wallet classification, x402 USDC payment readiness, and address-poisoning hygiene flags. Includes an Ed25519 signed execution receipt.",
-    tags: ["wallet", "balance", "base", "solana", "ens", "x402", "treasury"],
+      "Pre-flight wallet & counterparty intelligence for Base (eip155:8453, supporting 0x addresses plus .eth and .base.eth names) and Solana Mainnet with decisive PASS/CAUTION/BLOCK verdict and US Treasury OFAC SDN sanctions screening. Cites exact block height/timestamp or Solana slot, native ETH/SOL & USDC balances, liquid ERC-20/SPL holdings, EOA vs EIP-7702 vs EIP-1967 smart wallet classification, x402 USDC payment readiness, and address-poisoning hygiene flags. Includes an Ed25519 signed execution receipt.",
+    tags: ["wallet", "balance", "base", "solana", "ens", "ofac", "x402", "treasury"],
     exampleQuery: "chain=base&address=0x97909C29c73F373DB97219b523137895E58bEBb9",
     bazaarExtensions: buildValidatedBazaarExtension("GET", {
       input: {
@@ -283,6 +399,13 @@ export const PAID_ROUTES: Record<string, PaidRouteSpec> = {
           network: "eip155:8453",
           address: "0x97909C29c73F373DB97219b523137895E58bEBb9",
           resolved_from_name: null,
+          verdict: "PASS",
+          summary: "PASS: base wallet is OFAC-clear with 25 USDC (ready to pay & receive x402 USDC).",
+          sanctions: {
+            checked: true,
+            hit: false,
+            list_version: "US-Treasury-OFAC-SDN-2026-12-07",
+          },
           anchor: {
             block_number: 39104820,
             block_timestamp: "2026-12-07T00:00:00.000Z",
@@ -319,6 +442,9 @@ export const PAID_ROUTES: Record<string, PaidRouteSpec> = {
             chain: { type: "string", enum: ["base", "solana"] },
             network: { type: "string" },
             address: { type: "string" },
+            verdict: { type: "string", enum: ["PASS", "CAUTION", "BLOCK"] },
+            summary: { type: "string" },
+            sanctions: { type: "object" },
             anchor: { type: "object" },
             account: { type: "object" },
             native_balance: { type: "object" },
@@ -333,6 +459,9 @@ export const PAID_ROUTES: Record<string, PaidRouteSpec> = {
             "ok",
             "chain",
             "address",
+            "verdict",
+            "summary",
+            "sanctions",
             "anchor",
             "account",
             "native_balance",
@@ -714,7 +843,7 @@ export async function buildPaymentRequiredResponseObj(
   publicBaseUrl: string,
   errorMessage = "PAYMENT-SIGNATURE header is required"
 ) {
-  const live = await getFacilitatorLiveStatus();
+  const live = await getFacilitatorStatusForChallenge();
   const resourceUrl = `${publicBaseUrl}${route.path}`;
 
   const accepts: PaymentRequirementV2[] = [

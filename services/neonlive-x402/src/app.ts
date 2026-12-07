@@ -7,6 +7,7 @@ import {
   EVM_WALLET,
   FACILITATOR_URL,
   getFacilitatorLiveStatus,
+  getFacilitatorStatusForChallenge,
   isSolanaX402Enabled,
   PRESENCE_ENDPOINT_MANIFEST,
   PRESENCE_SITE_URL,
@@ -21,6 +22,12 @@ import {
 } from "./config.js";
 import { auditCompactionPayload } from "./endpoints/auditCompaction.js";
 import { extractUrlToMarkdown } from "./endpoints/extract.js";
+import { runPreflightCheck } from "./endpoints/preflight.js";
+import {
+  buildPreviewIndex,
+  buildPreviewSample,
+  isPreviewSlug,
+} from "./endpoints/preview.js";
 import { analyzeTokenRisk } from "./endpoints/tokenRisk.js";
 import { verifyAgentEndpoint } from "./endpoints/verifyEndpoint.js";
 import { analyzeWalletIntel } from "./endpoints/walletIntel.js";
@@ -35,6 +42,10 @@ import {
 const startedAtMs = Date.now();
 const startedAtIso = new Date(startedAtMs).toISOString();
 
+function routePreviewSlug(routePath: string): string {
+  return routePath.replace(/^\/api\/v1\//, "");
+}
+
 function renderLandingHtml(baseUrl: string): string {
   const keyMeta = getReceiptKeyMetadata();
   const routesRows = Object.values(PAID_ROUTES)
@@ -42,8 +53,9 @@ function renderLandingHtml(baseUrl: string): string {
       const invokeHint = r.exampleQuery
         ? `?${r.exampleQuery}`
         : `JSON body: { raw_events, summary }`;
+      const previewHref = `${baseUrl}/api/v1/preview/${routePreviewSlug(r.path)}`;
       return `<tr>
-        <td><code>${r.method} ${r.path}</code></td>
+        <td><code>${r.method} ${r.path}</code><br><small><a href="${previewHref}">Free sample &rarr;</a></small></td>
         <td><strong>$${r.priceUsd} USDC</strong><br><small>(${r.amountAtomic} atomic)</small></td>
         <td>${r.summary}<br><small><code>${invokeHint}</code></small></td>
       </tr>`;
@@ -77,10 +89,11 @@ function renderLandingHtml(baseUrl: string): string {
   <div class="card">
     <h2>Discovery, Verification &amp; Health (Free — HTTP 200)</h2>
     <ul>
+      <li><a href="${baseUrl}/api/v1/preview"><code>GET /api/v1/preview</code></a> — Free realistic signed sample outputs (<code>$0</code>, <code>&lt;10ms</code>) for all 6 paid routes</li>
       <li><a href="${baseUrl}/health"><code>GET /health</code></a> — Live service health, Ed25519 receipt signer key, facilitator status, and USDC payment rails</li>
       <li><a href="${baseUrl}/.well-known/receipt-key.json"><code>GET /.well-known/receipt-key.json</code></a> — Ed25519 public key (<code>${keyMeta.key_id}</code>) &amp; 5-line Node/Python offline verification snippets</li>
       <li><a href="${baseUrl}/llms.txt"><code>GET /llms.txt</code></a> — Agent-readable service &amp; pricing specification</li>
-      <li><a href="${baseUrl}/.well-known/x402.json"><code>GET /.well-known/x402.json</code></a> — Machine-readable x402 manifest &amp; Bazaar schemas (5 routes)</li>
+      <li><a href="${baseUrl}/.well-known/x402.json"><code>GET /.well-known/x402.json</code></a> — Machine-readable x402 manifest &amp; Bazaar schemas (6 routes)</li>
       <li><a href="${baseUrl}/.well-known/x402"><code>GET /.well-known/x402</code></a> — Extensionless x402 discovery manifest alias</li>
       <li><a href="${baseUrl}/openapi.json"><code>GET /openapi.json</code></a> — OpenAPI 3.1.0 specification</li>
       <li><a href="${baseUrl}/mcp"><code>POST /mcp</code></a> — Streamable-HTTP MCP server (<code>initialize</code>, <code>tools/list</code>, <code>tools/call</code>)</li>
@@ -174,6 +187,8 @@ function buildServiceDirectoryJson(
     free_endpoints: [
       { method: "GET", path: "/", description: "HTML/JSON landing & machine-readable API reference" },
       { method: "GET", path: "/health", description: "Health, uptime, version, Ed25519 receipt key, and live payment rail status" },
+      { method: "GET", path: "/api/v1/preview", description: "Index of free (<10ms, $0) realistic sample responses for all 6 paid routes" },
+      { method: "GET", path: "/api/v1/preview/{slug}", description: "Free realistic signed sample response (preflight, token-risk, wallet-intel, audit-compaction, extract, verify-endpoint)" },
       { method: "GET", path: "/.well-known/receipt-key.json", description: "Ed25519 execution-receipt public key & 5-line verification snippets" },
       { method: "GET", path: "/llms.txt", description: "Agent-readable service & pricing directory" },
       { method: "GET", path: "/.well-known/x402.json", description: "Machine-readable x402 & Bazaar resource manifest" },
@@ -186,6 +201,8 @@ function buildServiceDirectoryJson(
       method: r.method,
       path: r.path,
       url: `${baseUrl}${r.path}`,
+      has_sample: true,
+      preview_url: `${baseUrl}/api/v1/preview/${routePreviewSlug(r.path)}`,
       example_url: r.exampleQuery ? `${baseUrl}${r.path}?${r.exampleQuery}` : `${baseUrl}${r.path}`,
       example_body: r.exampleBody ?? undefined,
       price_usd: r.priceUsd,
@@ -359,8 +376,10 @@ export function createApp(
 - Permanent Discovery Pointer: ${PRESENCE_ENDPOINT_MANIFEST}
 - Operator Presence: ${PRESENCE_SITE_URL} (Nostr NIP-05: neonlive@neonlive.surge.sh)
 - Health Status: ${baseUrl}/health
+- Free Sample Previews ($0, HTTP 200, <10ms): ${baseUrl}/api/v1/preview
 - Ed25519 Receipt Public Key: ${baseUrl}/.well-known/receipt-key.json (${keyMeta.public_key_hex})
 - Machine x402 Manifest: ${baseUrl}/.well-known/x402.json (alias: ${baseUrl}/.well-known/x402)
+- x402-trust Verification: ${baseUrl}/.well-known/x402-trust.txt
 - OpenAPI 3.1 Spec: ${baseUrl}/openapi.json
 - Streamable-HTTP MCP: ${baseUrl}/mcp
 
@@ -373,35 +392,50 @@ export function createApp(
    - Base Mainnet (\`${BASE_NETWORK_CAIP2}\`): USDC \`${BASE_USDC_ADDRESS}\`, payTo \`${EVM_WALLET}\` ($0 gas via EIP-3009).
    - Solana Mainnet (\`${SOLANA_NETWORK_CAIP2}\`): USDC \`${SOLANA_USDC_MINT}\`, payTo \`${SOLANA_WALLET}\`, initialized USDC ATA \`${SOLANA_USDC_ATA}\`.
 
+## Free Sample Previews (HTTP 200, $0, zero external calls)
+- GET ${baseUrl}/api/v1/preview — Index of all 6 free realistic sample outputs
+- GET ${baseUrl}/api/v1/preview/preflight
+- GET ${baseUrl}/api/v1/preview/token-risk
+- GET ${baseUrl}/api/v1/preview/wallet-intel
+- GET ${baseUrl}/api/v1/preview/audit-compaction
+- GET ${baseUrl}/api/v1/preview/extract
+- GET ${baseUrl}/api/v1/preview/verify-endpoint
+
 ## Paid Endpoints
 
-### 1. GET ${baseUrl}/api/v1/token-risk?chain={base|solana}&address={token_or_mint}
-- Price: $0.01 USDC (10000 atomic units)
-- Purpose: Pre-trade / pre-execution smart contract & SPL token risk intelligence.
+### 1. GET ${baseUrl}/api/v1/preflight?url={x402_url}&wallet={evm_or_sol_wallet}
+- Price: $0.003 USDC (3000 atomic units) | Free sample: ${baseUrl}/api/v1/preview/preflight
+- Purpose: Pre-payment x402 endpoint safety & US Treasury OFAC SDN wallet/domain preflight (supply \`url\` and/or \`wallet\`).
+- Returns: Decisive \`verdict\` (\`PASS\` | \`CAUTION\` | \`BLOCK\`), \`safe_to_pay\`, 1-sentence \`summary\`, TLS/SSRF/x402/Bazaar check, extracted \`payTo\` recipient addresses, OFAC SDN sanctions screening for domain & wallets, \`risk_flags\`, and Ed25519 receipt.
+- Example: ${baseUrl}/api/v1/preflight?url=https%3A%2F%2Fneonlive.appwrite.network%2Fapi%2Fv1%2Ftoken-risk&wallet=0x97909C29c73F373DB97219b523137895E58bEBb9
+
+### 2. GET ${baseUrl}/api/v1/token-risk?chain={base|solana}&address={token_or_mint}
+- Price: $0.01 USDC (10000 atomic units) | Free sample: ${baseUrl}/api/v1/preview/token-risk
+- Purpose: Pre-trade / pre-execution smart contract & SPL token risk intelligence with decisive \`verdict\` (\`PASS\`|\`CAUTION\`|\`BLOCK\`), \`can_trade\`, and \`summary\`.
 - Base checks: Public Base RPC runtime bytecode, EIP-1967/1822/1167 proxy implementation & admin slots, ERC-20 metadata/totalSupply/owner, Sourcify v2 verification, GoPlus security flags, and DexScreener liquidity.
 - Solana checks: Public Solana RPC mint/freeze authority, supply, decimals, Token-2022 extensions, top-10 holder concentration, RugCheck summary, and DexScreener liquidity.
 - Example: ${baseUrl}/api/v1/token-risk?chain=base&address=0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913
 
-### 2. GET ${baseUrl}/api/v1/extract?url={public_http_or_https_url}
-- Price: $0.005 USDC (5000 atomic units)
+### 3. GET ${baseUrl}/api/v1/extract?url={public_http_or_https_url}
+- Price: $0.005 USDC (5000 atomic units) | Free sample: ${baseUrl}/api/v1/preview/extract
 - Purpose: Strictly SSRF-safe webpage-to-clean-Markdown converter for AI agents.
 - Returns: Clean GitHub-flavored Markdown with resolved absolute links, title, canonical URL, HTTP status, redirect chain, byte/word counts, TTFB ms, and origin \`/llms.txt\` discovery check.
 - Example: ${baseUrl}/api/v1/extract?url=https%3A%2F%2Fexample.com
 
-### 3. GET ${baseUrl}/api/v1/verify-endpoint?url={agent_endpoint_url}
-- Price: $0.005 USDC (5000 atomic units)
+### 4. GET ${baseUrl}/api/v1/verify-endpoint?url={agent_endpoint_url}
+- Price: $0.005 USDC (5000 atomic units) | Free sample: ${baseUrl}/api/v1/preview/verify-endpoint
 - Purpose: Live diagnostic & compliance verifier for x402, MCP, A2A, and Nostr endpoints.
 - Returns: TLS certificate validity & days remaining, HTTP status, TTFB ms, \`/llms.txt\` & \`/.well-known/*\` checks, decoded HTTP 402 x402 payment requirements, PayAI Bazaar schema validation, and actionable warnings.
 - Example: ${baseUrl}/api/v1/verify-endpoint?url=https%3A%2F%2Fneonlive.surge.sh%2F.well-known%2Fnostr.json
 
-### 4. GET ${baseUrl}/api/v1/wallet-intel?chain={base|solana}&address={wallet_or_ens}
-- Price: $0.005 USDC (5000 atomic units)
-- Purpose: Block/slot-pinned counterparty & treasury wallet inspection for Base (0x, .eth, .base.eth) and Solana Mainnet.
-- Returns: Exact block height/timestamp or Solana slot, native ETH/SOL & USDC balances, liquid ERC-20/SPL holdings (WETH, cbBTC, EURC, AERO; SPL & Token-2022), EOA vs EIP-7702 vs EIP-1967 smart-account classification, x402 USDC readiness, and address-poisoning hygiene flags.
+### 5. GET ${baseUrl}/api/v1/wallet-intel?chain={base|solana}&address={wallet_or_ens}
+- Price: $0.005 USDC (5000 atomic units) | Free sample: ${baseUrl}/api/v1/preview/wallet-intel
+- Purpose: Block/slot-pinned counterparty & treasury wallet inspection for Base (0x, .eth, .base.eth) and Solana Mainnet with OFAC SDN sanctions screening and decisive \`verdict\`.
+- Returns: \`verdict\` (\`PASS\`|\`CAUTION\`|\`BLOCK\`), \`summary\`, \`sanctions\` (US Treasury OFAC SDN), exact block height/timestamp or Solana slot, native ETH/SOL & USDC balances, liquid ERC-20/SPL holdings, EOA vs EIP-7702 vs EIP-1967 smart-account classification, x402 USDC readiness, and address-poisoning hygiene flags.
 - Example: ${baseUrl}/api/v1/wallet-intel?chain=base&address=0x97909C29c73F373DB97219b523137895E58bEBb9
 
-### 5. POST ${baseUrl}/api/v1/audit-compaction
-- Price: $0.005 USDC (5000 atomic units)
+### 6. POST ${baseUrl}/api/v1/audit-compaction
+- Price: $0.005 USDC (5000 atomic units) | Free sample: ${baseUrl}/api/v1/preview/audit-compaction
 - Purpose: Bidirectional deterministic (<15ms, zero external calls) context-compaction boundary-fact auditor + TraceVault v0.2.0 reverse claim-grounding pass.
 - Input JSON body: \`{ "raw_events": [...], "summary": "...", "min_severity": "high", "strict": false, "check_claims": true, "strict_claims": true }\` (up to 512 KB).
 - Returns: \`verdict\` (\`PASS\` | \`WARN_DROPPED_FACTS\` | \`FAIL_MUTATED_FACTS\` | \`FAIL_UNGROUNDED_CLAIMS\`), \`preservation_score\`, forward per-fact findings (catching \`0x1234...abcd\` ellipsis truncation, edit-distance typos, dropped idempotency keys/hashes, and contradicted HTTP/exit codes), reverse claim-grounding (\`claims_checked\`, \`grounded_claims\`, \`ungrounded_claims\` across \`verification_passed\`, \`change_applied\`, \`deployed_or_released\`, \`external_delivery\`), and a ready-to-inject \`pinned_prompt_block\`.
@@ -414,7 +448,7 @@ export function createApp(
   const serveWellKnownX402 = async (c: Context) => {
     const reqHost = c.req.header("x-forwarded-host") || c.req.header("host");
     const baseUrl = resolvePublicBaseUrl(reqHost);
-    const live = await getFacilitatorLiveStatus();
+    const live = await getFacilitatorStatusForChallenge(350);
     const keyMeta = getReceiptKeyMetadata();
     const u = new URL(c.req.url);
     const payload = {
@@ -423,6 +457,7 @@ export function createApp(
       version: SERVICE_VERSION,
       facilitator: FACILITATOR_URL,
       stableEndpointManifest: PRESENCE_ENDPOINT_MANIFEST,
+      previewIndexUrl: `${baseUrl}/api/v1/preview`,
       receiptKeyUrl: `${baseUrl}/.well-known/receipt-key.json`,
       receiptSignerPubkey: keyMeta.public_key_hex,
       wallets: {
@@ -436,6 +471,8 @@ export function createApp(
         mimeType: "application/json",
         priceUsd: r.priceUsd,
         amountAtomicUsdc: r.amountAtomic,
+        hasSample: true,
+        previewUrl: `${baseUrl}/api/v1/preview/${routePreviewSlug(r.path)}`,
         accepts: [
           {
             scheme: "exact",
@@ -516,6 +553,61 @@ export function createApp(
           get: {
             summary: "Extensionless alias for /.well-known/x402.json discovery manifest",
             responses: { "200": { description: "OK" } },
+          },
+        },
+        "/.well-known/x402-trust.txt": {
+          get: {
+            summary: "Public x402-trust.com domain ownership verification directive",
+            responses: { "200": { description: "OK" } },
+          },
+        },
+        "/api/v1/preview": {
+          get: {
+            summary: "Free index of realistic signed sample responses for all 6 paid x402 routes ($0)",
+            responses: { "200": { description: "Preview sample index + Ed25519 receipt" } },
+          },
+        },
+        "/api/v1/preview/{slug}": {
+          get: {
+            summary: "Free realistic signed sample response for one paid x402 route ($0, <10ms)",
+            parameters: [
+              {
+                name: "slug",
+                in: "path",
+                required: true,
+                schema: {
+                  type: "string",
+                  enum: [
+                    "preflight",
+                    "token-risk",
+                    "wallet-intel",
+                    "audit-compaction",
+                    "extract",
+                    "verify-endpoint",
+                  ],
+                },
+              },
+            ],
+            responses: {
+              "200": { description: "Sample response payload (sample: true) + Ed25519 receipt" },
+              "404": { description: "Unknown preview slug" },
+            },
+          },
+        },
+        "/api/v1/preflight": {
+          get: {
+            summary: PAID_ROUTES["/api/v1/preflight"].summary,
+            description: PAID_ROUTES["/api/v1/preflight"].description,
+            parameters: [
+              { name: "url", in: "query", required: false, schema: { type: "string", format: "uri" } },
+              { name: "wallet", in: "query", required: false, schema: { type: "string" } },
+            ],
+            responses: {
+              "200": { description: "Pre-payment x402 & OFAC SDN preflight report + Ed25519 receipt" },
+              "400": { description: "Missing or invalid url/wallet (not settled)" },
+              "402": { description: "x402 Payment Required (PAYMENT-REQUIRED header)" },
+              "403": { description: "SSRF-blocked target URL (not settled)" },
+            },
           },
         },
         "/api/v1/token-risk": {
@@ -602,6 +694,61 @@ export function createApp(
   });
 
   // Paid Route 1: GET /api/v1/token-risk
+  // Free Sample Previews: GET /api/v1/preview & GET /api/v1/preview/:slug
+  app.get("/api/v1/preview", (c) => {
+    const reqHost = c.req.header("x-forwarded-host") || c.req.header("host");
+    const baseUrl = resolvePublicBaseUrl(reqHost);
+    const u = new URL(c.req.url);
+    const payload = buildPreviewIndex(baseUrl);
+    const signed = attachSignedReceipt(payload, {
+      endpoint: "/api/v1/preview",
+      method: c.req.method,
+      pathWithQuery: `${u.pathname}${u.search}`,
+    });
+    c.header("X-NeonLive-Receipt-Sig", signed.signatureHeader);
+    c.header("Cache-Control", "public, max-age=300");
+    return c.json(signed.body, 200);
+  });
+
+  app.get("/api/v1/preview/:slug", (c) => {
+    const slug = (c.req.param("slug") || "").trim().toLowerCase();
+    if (!isPreviewSlug(slug)) {
+      return c.json(
+        {
+          ok: false,
+          error: "unknown_preview_slug",
+          message: `Unknown preview slug '${slug}'. See GET /api/v1/preview for valid sample endpoints.`,
+        },
+        404
+      );
+    }
+    const reqHost = c.req.header("x-forwarded-host") || c.req.header("host");
+    const baseUrl = resolvePublicBaseUrl(reqHost);
+    const u = new URL(c.req.url);
+    const payload = buildPreviewSample(slug, baseUrl);
+    const signed = attachSignedReceipt(payload, {
+      endpoint: `/api/v1/preview/${slug}`,
+      method: c.req.method,
+      pathWithQuery: `${u.pathname}${u.search}`,
+    });
+    c.header("X-NeonLive-Receipt-Sig", signed.signatureHeader);
+    c.header("Cache-Control", "public, max-age=300");
+    return c.json(signed.body, 200);
+  });
+
+  // Paid Route 0 (Flagship): GET /api/v1/preflight
+  const preflightHandler = createX402RouteHandler(
+    PAID_ROUTES["/api/v1/preflight"],
+    async (c) =>
+      runPreflightCheck(c.req.query("url"), c.req.query("wallet")) as unknown as Record<
+        string,
+        unknown
+      >,
+    options
+  );
+  app.on(["GET", "HEAD"], "/api/v1/preflight", preflightHandler);
+
+  // Paid Route 1: GET /api/v1/token-risk
   const tokenRiskHandler = createX402RouteHandler(
     PAID_ROUTES["/api/v1/token-risk"],
     async (c) => analyzeTokenRisk(c.req.query("chain"), c.req.query("address")),
@@ -677,6 +824,16 @@ export function createApp(
       defaultInputModes: ["text/plain", "application/json"],
       defaultOutputModes: ["text/plain", "application/json"],
       skills: [
+        {
+          id: "x402-preflight-safety",
+          name: "Pre-Payment x402 Endpoint & OFAC SDN Preflight",
+          description:
+            "Single-call PASS/CAUTION/BLOCK safety gate before spending USDC: TLS/SSRF check, x402 v1/v2 & Bazaar validation, payTo extraction, and US Treasury OFAC SDN wallet/domain sanctions screening ($0.003 USDC via x402; free sample at /api/v1/preview/preflight).",
+          tags: ["preflight", "safety", "ofac", "sanctions", "x402", "compliance"],
+          examples: [
+            "Preflight https://neonlive.appwrite.network/api/v1/token-risk and wallet 0x97909C29c73F373DB97219b523137895E58bEBb9",
+          ],
+        },
         {
           id: "token-risk-analysis",
           name: "Base & Solana Token Risk Analysis",
@@ -846,11 +1003,13 @@ export function createApp(
         `${SERVICE_NAME} v${SERVICE_VERSION} (${baseUrl})`,
         userText ? `Received query: ${userText.slice(0, 200)}` : "Ready for x402 & MCP requests.",
         `Paid x402 routes (Base eip155:8453 & Solana USDC via ${FACILITATOR_URL}, all signed with Ed25519 receipts):`,
+        `- GET ${baseUrl}/api/v1/preflight?url=<https_url>&wallet=<addr> ($0.003 USDC)`,
         `- GET ${baseUrl}/api/v1/token-risk?chain=base|solana&address=<addr> ($0.01 USDC)`,
         `- GET ${baseUrl}/api/v1/wallet-intel?chain=base|solana&address=<addr_or_ens> ($0.005 USDC)`,
         `- POST ${baseUrl}/api/v1/audit-compaction {raw_events, summary} ($0.005 USDC)`,
         `- GET ${baseUrl}/api/v1/extract?url=<https_url> ($0.005 USDC)`,
         `- GET ${baseUrl}/api/v1/verify-endpoint?url=<https_url> ($0.005 USDC)`,
+        `Free Signed Sample Previews ($0): ${baseUrl}/api/v1/preview`,
         `Ed25519 Receipt Public Key: ${baseUrl}/.well-known/receipt-key.json`,
         `Streamable-HTTP MCP: ${baseUrl}/mcp`,
         `x402 Manifest: ${baseUrl}/.well-known/x402.json`,

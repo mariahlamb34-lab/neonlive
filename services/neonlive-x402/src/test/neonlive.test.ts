@@ -19,9 +19,12 @@ import {
 } from "../config.js";
 import { auditCompactionPayload } from "../endpoints/auditCompaction.js";
 import { extractUrlToMarkdown } from "../endpoints/extract.js";
-import { analyzeTokenRisk } from "../endpoints/tokenRisk.js";
+import { runPreflightCheck } from "../endpoints/preflight.js";
+import { PREVIEW_SLUGS } from "../endpoints/preview.js";
+import { analyzeTokenRisk, InputValidationError } from "../endpoints/tokenRisk.js";
 import { verifyAgentEndpoint } from "../endpoints/verifyEndpoint.js";
 import { analyzeWalletIntel } from "../endpoints/walletIntel.js";
+import { screenOfacAddress, screenOfacDomain } from "../ofac.js";
 import {
   getReceiptKeyMetadata,
   verifySignedResponsePayload,
@@ -115,7 +118,7 @@ test("SSRF IP and URL guards block loopback, RFC1918, metadata, IPv6, non-http s
   assert.ok(good.resolvedIps.length > 0);
 });
 
-test("Free discovery & receipt-key routes return 200, v1.2.1 dual-rail metadata, /.well-known/x402 alias, x402-trust.txt, and cryptographically valid Ed25519 receipts", async () => {
+test("Free discovery & receipt-key routes return 200, v1.3.0 dual-rail metadata, /.well-known/x402 alias, x402-trust.txt, and cryptographically valid Ed25519 receipts", async () => {
   const app = createApp();
   const keyMeta = getReceiptKeyMetadata();
 
@@ -126,7 +129,7 @@ test("Free discovery & receipt-key routes return 200, v1.2.1 dual-rail metadata,
   const health = (await healthRes.json()) as Record<string, unknown>;
   assert.equal(health.status, "ok");
   assert.equal(health.version, SERVICE_VERSION);
-  assert.equal(health.paid_routes_count, 5);
+  assert.equal(health.paid_routes_count, 6);
   assert.equal(health.solana_usdc_ata, SOLANA_USDC_ATA);
   assert.equal(health.solana_usdc_ata_initialized, true);
   assert.equal(health.solana_x402_enabled, true);
@@ -149,6 +152,8 @@ test("Free discovery & receipt-key routes return 200, v1.2.1 dual-rail metadata,
   const llmsRes = await app.request("http://localhost/llms.txt");
   assert.equal(llmsRes.status, 200);
   const llmsText = await llmsRes.text();
+  assert.match(llmsText, /\/api\/v1\/preflight/);
+  assert.match(llmsText, /\/api\/v1\/preview/);
   assert.match(llmsText, /\/api\/v1\/token-risk/);
   assert.match(llmsText, /\/api\/v1\/extract/);
   assert.match(llmsText, /\/api\/v1\/verify-endpoint/);
@@ -159,10 +164,14 @@ test("Free discovery & receipt-key routes return 200, v1.2.1 dual-rail metadata,
   const wkRes = await app.request("http://localhost/.well-known/x402.json");
   assert.equal(wkRes.status, 200);
   const wk = (await wkRes.json()) as Record<string, unknown> & {
-    resources: Array<{ accepts: Array<{ network: string }> }>;
+    previewIndexUrl: string;
+    resources: Array<{ hasSample: boolean; previewUrl: string; accepts: Array<{ network: string }> }>;
   };
-  assert.equal(wk.resources.length, 5);
+  assert.equal(wk.resources.length, 6);
+  assert.match(wk.previewIndexUrl, /\/api\/v1\/preview$/);
   for (const resItem of wk.resources) {
+    assert.equal(resItem.hasSample, true);
+    assert.match(resItem.previewUrl, /\/api\/v1\/preview\/[a-z-]+$/);
     assert.equal(resItem.accepts.length, 2);
     const nets = resItem.accepts.map((a) => a.network);
     assert.ok(nets.includes(BASE_NETWORK_CAIP2));
@@ -213,7 +222,7 @@ test("Free discovery & receipt-key routes return 200, v1.2.1 dual-rail metadata,
   assert.equal(agentRes.status, 200);
   const agentCard = (await agentRes.json()) as { version: string; skills: unknown[] };
   assert.equal(agentCard.version, SERVICE_VERSION);
-  assert.equal(agentCard.skills.length, 5);
+  assert.equal(agentCard.skills.length, 6);
 
   // Crawler & domain-claim hygiene routes added in v1.1.1
   const robotsRes = await app.request("http://localhost/robots.txt");
@@ -249,6 +258,9 @@ test("Free discovery & receipt-key routes return 200, v1.2.1 dual-rail metadata,
   const openApiRes = await app.request("http://localhost/openapi.json");
   assert.equal(openApiRes.status, 200);
   const openApi = (await openApiRes.json()) as { paths: Record<string, unknown> };
+  assert.ok(openApi.paths["/api/v1/preflight"]);
+  assert.ok(openApi.paths["/api/v1/preview"]);
+  assert.ok(openApi.paths["/api/v1/preview/{slug}"]);
   assert.ok(openApi.paths["/api/v1/wallet-intel"]);
   assert.ok(openApi.paths["/api/v1/audit-compaction"]);
 
@@ -259,9 +271,10 @@ test("Free discovery & receipt-key routes return 200, v1.2.1 dual-rail metadata,
   assert.match(await htmlRes.text(), /NeonLive Agent Intelligence API/);
 });
 
-test("Unpaid probes on all 5 paid routes (GET, HEAD, and POST) return spec-valid x402 402 challenges and valid Bazaar schemas", async () => {
+test("Unpaid probes on all 6 paid routes (GET, HEAD, and POST) return spec-valid x402 402 challenges and valid Bazaar schemas", async () => {
   const app = createApp();
   const routes: Array<[string, "GET" | "POST", string]> = [
+    ["/api/v1/preflight", "GET", "3000"],
     ["/api/v1/token-risk", "GET", "10000"],
     ["/api/v1/extract", "GET", "5000"],
     ["/api/v1/verify-endpoint", "GET", "5000"],
@@ -335,6 +348,158 @@ test("Unpaid probes on all 5 paid routes (GET, HEAD, and POST) return spec-valid
   } finally {
     delete process.env.ENABLE_SOLANA_X402;
   }
+});
+
+test("Free /api/v1/preview index and all 6 /api/v1/preview/{slug} sample routes return 200, sample:true, fast latency, and valid Ed25519 receipts", async () => {
+  const app = createApp();
+  const keyMeta = getReceiptKeyMetadata();
+
+  const idxRes = await app.request("https://neonlive.appwrite.network/api/v1/preview", {
+    headers: { Host: "neonlive.appwrite.network" },
+  });
+  assert.equal(idxRes.status, 200);
+  const idx = (await idxRes.json()) as Record<string, unknown> & {
+    sample: boolean;
+    has_sample: boolean;
+    previews: Array<{ slug: string; preview_url: string }>;
+  };
+  assert.equal(idx.sample, true);
+  assert.equal(idx.has_sample, true);
+  assert.equal(idx.previews.length, 6);
+  assert.equal(standaloneOfflineVerify5Lines(idx), true);
+
+  for (const slug of PREVIEW_SLUGS) {
+    const t0 = performance.now();
+    const res = await app.request(`https://neonlive.appwrite.network/api/v1/preview/${slug}`, {
+      headers: { Host: "neonlive.appwrite.network" },
+    });
+    const elapsedMs = performance.now() - t0;
+    assert.equal(res.status, 200, `Expected 200 on /api/v1/preview/${slug}`);
+    assert.ok(elapsedMs < 150, `Expected fast <150ms sample response on ${slug}, got ${elapsedMs}ms`);
+    const body = (await res.json()) as Record<string, unknown>;
+    assert.equal(body.ok, true);
+    assert.equal(body.sample, true);
+    assert.equal(body.preview_for, `/api/v1/${slug}`);
+    assert.equal(standaloneOfflineVerify5Lines(body), true);
+    assert.equal(verifySignedResponsePayload(body, keyMeta.public_key_hex).valid, true);
+  }
+
+  const badSlugRes = await app.request("http://localhost/api/v1/preview/does-not-exist");
+  assert.equal(badSlugRes.status, 404);
+});
+
+test("OFAC SDN screening and /api/v1/preflight engine enforce PASS/BLOCK verdicts, SSRF guards, and pre-settle input validation", async () => {
+  // Direct OFAC SDN address & domain screening (US Treasury SDN bundled dataset)
+  const evmHit = screenOfacAddress("0x098B716B8Aaf21512996dC57EB0615e2383E2f96");
+  assert.equal(evmHit.hit, true);
+  assert.equal(evmHit.match_type, "evm_address");
+  const evmHitLower = screenOfacAddress("0x098b716b8aaf21512996dc57eb0615e2383e2f96");
+  assert.equal(evmHitLower.hit, true);
+
+  const solHit = screenOfacAddress("42RLPACwZPx3vYYmxSueqsogfynBDqXK298EDsNoyoHi");
+  assert.equal(solHit.hit, true);
+  assert.equal(solHit.match_type, "solana_address");
+
+  assert.equal(screenOfacAddress(EVM_WALLET).hit, false);
+  assert.equal(screenOfacAddress(SOLANA_WALLET).hit, false);
+  assert.equal(screenOfacDomain("tornado.cash").hit, true);
+  assert.equal(screenOfacDomain("app.garantex.org").hit, true);
+  assert.equal(screenOfacDomain("neonlive.appwrite.network").hit, false);
+
+  // Validation & SSRF guards
+  await assert.rejects(
+    () => runPreflightCheck(undefined, undefined),
+    (err: unknown) => err instanceof InputValidationError && err.code === "missing_preflight_target"
+  );
+  await assert.rejects(
+    () => runPreflightCheck(undefined, "not-a-wallet"),
+    (err: unknown) => err instanceof InputValidationError && err.code === "invalid_wallet_address"
+  );
+  await assert.rejects(
+    () => runPreflightCheck("http://127.0.0.1:8402/health", undefined),
+    (err: unknown) => err instanceof SsrfBlockedError
+  );
+
+  // Wallet-only sanctioned vs clean preflight
+  const blockedEvm = await runPreflightCheck(undefined, "0x098B716B8Aaf21512996dC57EB0615e2383E2f96");
+  assert.equal(blockedEvm.verdict, "BLOCK");
+  assert.equal(blockedEvm.safe_to_pay, false);
+  assert.equal(blockedEvm.sanctions_hit, true);
+  assert.ok(blockedEvm.risk_flags.some((f) => f.code === "OFAC_SANCTIONED_ADDRESS"));
+
+  const blockedSol = await runPreflightCheck(undefined, "42RLPACwZPx3vYYmxSueqsogfynBDqXK298EDsNoyoHi");
+  assert.equal(blockedSol.verdict, "BLOCK");
+  assert.equal(blockedSol.safe_to_pay, false);
+  assert.equal(blockedSol.sanctions_hit, true);
+
+  const cleanWallet = await runPreflightCheck(undefined, EVM_WALLET);
+  assert.equal(cleanWallet.verdict, "PASS");
+  assert.equal(cleanWallet.safe_to_pay, true);
+  assert.equal(cleanWallet.sanctions_hit, false);
+
+  // Live endpoint preflight on our public endpoint + wallet
+  const livePreflight = await runPreflightCheck(
+    "https://neonlive.appwrite.network/api/v1/token-risk",
+    EVM_WALLET
+  );
+  assert.equal(livePreflight.ok, true);
+  assert.equal(livePreflight.sanctions_hit, false);
+  assert.equal(livePreflight.x402_valid, true);
+  assert.equal(livePreflight.verdict, "PASS");
+  assert.equal(livePreflight.safe_to_pay, true);
+  assert.ok(livePreflight.pay_to_addresses.includes(EVM_WALLET));
+
+  // Paid HTTP middleware pre-settle guards + settled Ed25519 receipt on /api/v1/preflight
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "neonlive-preflight-test-"));
+  const logFile = path.join(tmpDir, "payments.jsonl");
+  let settleCalls = 0;
+  const mockFacilitator: FacilitatorDriver = {
+    async verify() {
+      return { isValid: true, payer: "0x1111111111111111111111111111111111111111", httpStatus: 200 };
+    },
+    async settle(_v, _p, reqs) {
+      settleCalls += 1;
+      return {
+        success: true,
+        transaction: "0xpreflighttx",
+        network: String(reqs.network),
+        payer: "0x1111111111111111111111111111111111111111",
+        httpStatus: 200,
+      };
+    },
+  };
+  const app = createApp({ facilitatorDriver: mockFacilitator, paymentsLogPath: logFile });
+  const sig = Buffer.from(
+    JSON.stringify({
+      x402Version: 2,
+      accepted: { scheme: "exact", network: BASE_NETWORK_CAIP2 },
+      payload: { signature: "0xok" },
+    })
+  ).toString("base64");
+
+  const missingRes = await app.request("http://localhost/api/v1/preflight", {
+    headers: { "PAYMENT-SIGNATURE": sig },
+  });
+  assert.equal(missingRes.status, 400);
+  assert.equal(settleCalls, 0);
+
+  const ssrfRes = await app.request(
+    "http://localhost/api/v1/preflight?url=http%3A%2F%2F169.254.169.254%2Flatest%2Fmeta-data%2F",
+    { headers: { "PAYMENT-SIGNATURE": sig } }
+  );
+  assert.equal(ssrfRes.status, 403);
+  assert.equal(settleCalls, 0);
+
+  const paidRes = await app.request(
+    "http://localhost/api/v1/preflight?wallet=0x098B716B8Aaf21512996dC57EB0615e2383E2f96",
+    { headers: { "PAYMENT-SIGNATURE": sig } }
+  );
+  assert.equal(paidRes.status, 200);
+  assert.equal(settleCalls, 1);
+  const paidBody = (await paidRes.json()) as Record<string, unknown>;
+  assert.equal(paidBody.verdict, "BLOCK");
+  assert.equal(paidBody.sanctions_hit, true);
+  assert.equal(standaloneOfflineVerify5Lines(paidBody), true);
 });
 
 test("x402 middleware handles malformed headers, verify failures, pre-settle SSRF/input guards, v1/v2 settlements, and Ed25519 receipts", async () => {
@@ -694,6 +859,10 @@ test("Live wallet-intel endpoint inspects real Base wallet/contract and real Sol
   const baseWallet = await analyzeWalletIntel("base", EVM_WALLET);
   assert.equal(baseWallet.ok, true);
   assert.equal(baseWallet.chain, "base");
+  assert.ok(["PASS", "CAUTION", "BLOCK"].includes(baseWallet.verdict));
+  assert.ok(typeof baseWallet.summary === "string" && baseWallet.summary.length > 10);
+  assert.equal(baseWallet.sanctions.checked, true);
+  assert.equal(baseWallet.sanctions.hit, false);
   assert.ok(typeof baseWallet.anchor.block_number === "number" && baseWallet.anchor.block_number > 1_000_000);
   assert.ok(baseWallet.anchor.block_timestamp);
   assert.equal(baseWallet.account.type, "eoa");
@@ -704,6 +873,10 @@ test("Live wallet-intel endpoint inspects real Base wallet/contract and real Sol
   const solWallet = await analyzeWalletIntel("solana", SOLANA_WALLET);
   assert.equal(solWallet.ok, true);
   assert.equal(solWallet.chain, "solana");
+  assert.ok(["PASS", "CAUTION", "BLOCK"].includes(solWallet.verdict));
+  assert.ok(typeof solWallet.summary === "string" && solWallet.summary.length > 10);
+  assert.equal(solWallet.sanctions.checked, true);
+  assert.equal(solWallet.sanctions.hit, false);
   assert.ok(typeof solWallet.anchor.slot === "number" && solWallet.anchor.slot > 100_000_000);
   assert.equal(solWallet.native_balance.symbol, "SOL");
   assert.equal(solWallet.usdc_balance.symbol, "USDC");
@@ -757,6 +930,17 @@ test("Live token-risk, extract, and verify-endpoint handlers work end-to-end on 
   assert.equal(baseReport.ok, true);
   assert.equal(baseReport.chain, "base");
   assert.equal(baseReport.onchain.token.symbol, "USDC");
+  assert.ok(["PASS", "CAUTION", "BLOCK"].includes(baseReport.verdict));
+  assert.ok(typeof baseReport.summary === "string" && baseReport.summary.length > 10);
+  assert.equal(typeof baseReport.can_trade, "boolean");
+  assert.ok(["adequate", "low", "none", "unknown"].includes(baseReport.liquidity_flag));
+
+  // Second immediate call should return quickly from 60s TTL cache
+  const baseCached = (await analyzeTokenRisk(
+    "base",
+    "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"
+  )) as Record<string, unknown>;
+  assert.equal(baseCached.cached, true);
 
   const solReport = await analyzeTokenRisk(
     "solana",
@@ -765,6 +949,8 @@ test("Live token-risk, extract, and verify-endpoint handlers work end-to-end on 
   assert.equal(solReport.ok, true);
   assert.equal(solReport.chain, "solana");
   assert.equal(solReport.onchain.is_spl_mint, true);
+  assert.ok(["PASS", "CAUTION", "BLOCK"].includes(solReport.verdict));
+  assert.ok(typeof solReport.summary === "string" && solReport.summary.length > 10);
 
   const extracted = await extractUrlToMarkdown("https://docs.payai.network/llms.txt");
   assert.equal(extracted.ok, true);
@@ -784,7 +970,7 @@ test("Live token-risk, extract, and verify-endpoint handlers work end-to-end on 
   assert.ok(verified.protocols_detected.includes("nostr-nip05"));
 });
 
-test("Streamable-HTTP /mcp v1.2.1 exposes 5 tools, quotes/calls POST audit-compaction, and verifies Ed25519 receipts", async () => {
+test("Streamable-HTTP /mcp v1.3.0 exposes 6 tools, previews samples, quotes /api/v1/preflight, calls POST audit-compaction, and verifies Ed25519 receipts", async () => {
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "neonlive-mcp-test-"));
   const logFile = path.join(tmpDir, "payments.jsonl");
   let settleCalls = 0;
@@ -822,7 +1008,49 @@ test("Streamable-HTTP /mcp v1.2.1 exposes 5 tools, quotes/calls POST audit-compa
   };
   assert.equal(getMeta.protocol, "mcp");
   assert.equal(getMeta.serverInfo.version, SERVICE_VERSION);
-  assert.equal(getMeta.tools.length, 5);
+  assert.equal(getMeta.tools.length, 6);
+
+  const previewMcpRes = await app.request("https://neonlive.appwrite.network/mcp", {
+    method: "POST",
+    headers: { Host: "neonlive.appwrite.network", "Content-Type": "application/json" },
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      id: 8,
+      method: "tools/call",
+      params: { name: "preview_x402_sample", arguments: { slug: "preflight" } },
+    }),
+  });
+  assert.equal(previewMcpRes.status, 200);
+  const previewMcpBody = (await previewMcpRes.json()) as {
+    result: { isError?: boolean; structuredContent: { sample: boolean; verdict: string } };
+  };
+  assert.ok(!previewMcpBody.result.isError);
+  assert.equal(previewMcpBody.result.structuredContent.sample, true);
+  assert.equal(previewMcpBody.result.structuredContent.verdict, "PASS");
+
+  const quotePreflightRes = await app.request("https://neonlive.appwrite.network/mcp", {
+    method: "POST",
+    headers: { Host: "neonlive.appwrite.network", "Content-Type": "application/json" },
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      id: 9,
+      method: "tools/call",
+      params: {
+        name: "quote_x402_call",
+        arguments: {
+          endpoint: "/api/v1/preflight",
+          url: "https://neonlive.appwrite.network/api/v1/token-risk",
+          wallet: EVM_WALLET,
+        },
+      },
+    }),
+  });
+  assert.equal(quotePreflightRes.status, 200);
+  const quotePreflightBody = (await quotePreflightRes.json()) as {
+    result: { structuredContent: { status: number; challenge: { accepts: Array<{ amount: string }> } } };
+  };
+  assert.equal(quotePreflightBody.result.structuredContent.status, 402);
+  assert.equal(quotePreflightBody.result.structuredContent.challenge.accepts[0].amount, "3000");
 
   const sig = Buffer.from(
     JSON.stringify({

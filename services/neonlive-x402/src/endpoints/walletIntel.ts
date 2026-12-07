@@ -12,6 +12,66 @@ import {
   type RiskFlag,
   type SourceAttribution,
 } from "./tokenRisk.js";
+import { screenOfacAddress, type OfacScreenResult } from "../ofac.js";
+
+export type WalletVerdict = "PASS" | "CAUTION" | "BLOCK";
+
+const WALLET_INTEL_CACHE_TTL_MS = 60_000;
+const WALLET_INTEL_CACHE_MAX = 256;
+const walletIntelCache = new Map<string, { expiresAt: number; value: unknown }>();
+
+function readWalletIntelCache<T extends Record<string, unknown>>(key: string): T | null {
+  const entry = walletIntelCache.get(key);
+  if (!entry) return null;
+  if (entry.expiresAt <= Date.now()) {
+    walletIntelCache.delete(key);
+    return null;
+  }
+  return { ...(entry.value as T), cached: true };
+}
+
+function writeWalletIntelCache(key: string, value: unknown): void {
+  if (walletIntelCache.size >= WALLET_INTEL_CACHE_MAX) {
+    const firstKey = walletIntelCache.keys().next().value;
+    if (firstKey) walletIntelCache.delete(firstKey);
+  }
+  walletIntelCache.set(key, { expiresAt: Date.now() + WALLET_INTEL_CACHE_TTL_MS, value });
+}
+
+function computeWalletDecision(params: {
+  chain: "base" | "solana";
+  address: string;
+  sanctions: OfacScreenResult;
+  flags: RiskFlag[];
+  usdcUi: string;
+  canPay: boolean;
+  readyToReceive: boolean;
+}): { verdict: WalletVerdict; summary: string } {
+  if (params.sanctions.hit) {
+    return {
+      verdict: "BLOCK",
+      summary: `BLOCK: ${params.chain} address ${params.address} matches US Treasury OFAC SDN sanctions list (${params.sanctions.list_version}).`,
+    };
+  }
+  const elevated = params.flags.filter(
+    (f) => f.severity === "critical" || f.severity === "high" || f.severity === "medium"
+  );
+  if (elevated.length > 0) {
+    return {
+      verdict: "CAUTION",
+      summary: `CAUTION: ${params.chain} wallet is OFAC-clear with ${params.usdcUi} USDC, but carries flags: ${elevated.map((f) => f.code).join(", ")}.`,
+    };
+  }
+  const payState = params.canPay
+    ? "ready to pay & receive x402 USDC"
+    : params.readyToReceive
+      ? "ready to receive x402 USDC (0 spendable USDC)"
+      : "requires USDC ATA/balance before x402";
+  return {
+    verdict: "PASS",
+    summary: `PASS: ${params.chain} wallet is OFAC-clear with ${params.usdcUi} USDC (${payState}).`,
+  };
+}
 
 const EIP1967_IMPL_SLOT =
   "0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc";
@@ -200,7 +260,7 @@ async function callEvmRpcBatch(
     try {
       const res = await fetch(rpcUrl, {
         method: "POST",
-        signal: AbortSignal.timeout(7500),
+        signal: AbortSignal.timeout(4500),
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(
           calls.map((c) => ({ jsonrpc: "2.0", id: c.id, method: c.method, params: c.params }))
@@ -321,7 +381,7 @@ async function callSolanaRpcWithSlot<T>(
     try {
       const res = await fetch(rpcUrl, {
         method: "POST",
-        signal: AbortSignal.timeout(7500),
+        signal: AbortSignal.timeout(4500),
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
       });
@@ -364,7 +424,12 @@ export async function analyzeWalletIntel(chainRaw?: string, addressRaw?: string)
   }
 
   if (chain === "base") {
-    return analyzeBaseWallet(addressInput);
+    const cacheKey = `base:${addressInput.toLowerCase()}`;
+    const cached = readWalletIntelCache<Awaited<ReturnType<typeof analyzeBaseWallet>>>(cacheKey);
+    if (cached) return cached;
+    const fresh = await analyzeBaseWallet(addressInput);
+    writeWalletIntelCache(cacheKey, fresh);
+    return fresh;
   }
 
   if (!/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(addressInput)) {
@@ -373,7 +438,12 @@ export async function analyzeWalletIntel(chainRaw?: string, addressRaw?: string)
       "Solana wallet address must be a valid base58 public key (32-44 chars)"
     );
   }
-  return analyzeSolanaWallet(addressInput);
+  const cacheKey = `solana:${addressInput}`;
+  const cached = readWalletIntelCache<Awaited<ReturnType<typeof analyzeSolanaWallet>>>(cacheKey);
+  if (cached) return cached;
+  const fresh = await analyzeSolanaWallet(addressInput);
+  writeWalletIntelCache(cacheKey, fresh);
+  return fresh;
 }
 
 async function analyzeBaseWallet(addressOrName: string) {
@@ -526,12 +596,40 @@ async function analyzeBaseWallet(addressOrName: string) {
     });
   }
 
+  const sanctions = screenOfacAddress(address);
+  sources.push({
+    source: `ofac_sdn (${sanctions.list_version})`,
+    ok: true,
+    latency_ms: 0,
+  });
+  if (sanctions.hit) {
+    flags.push({
+      code: "OFAC_SANCTIONED_ADDRESS",
+      severity: "critical",
+      detail: `Address matches US Treasury OFAC SDN digital-currency sanctions list (${sanctions.list_version})`,
+      source: "ofac_sdn",
+    });
+  }
+
+  const decision = computeWalletDecision({
+    chain: "base",
+    address,
+    sanctions,
+    flags,
+    usdcUi: usdcEntry.ui,
+    canPay: usdcRaw >= 1000n,
+    readyToReceive: true,
+  });
+
   return {
     ok: true,
     chain: "base" as const,
     network: BASE_NETWORK_CAIP2,
     address,
     resolved_from_name: resolvedFromName,
+    verdict: decision.verdict,
+    summary: decision.summary,
+    sanctions,
     anchor: {
       block_number: blockNumber,
       block_hash: latestBlock?.hash ?? null,
@@ -825,12 +923,41 @@ async function analyzeSolanaWallet(address: string) {
     });
   }
 
+  const sanctions = screenOfacAddress(address);
+  sources.push({
+    source: `ofac_sdn (${sanctions.list_version})`,
+    ok: true,
+    latency_ms: 0,
+  });
+  if (sanctions.hit) {
+    flags.push({
+      code: "OFAC_SANCTIONED_ADDRESS",
+      severity: "critical",
+      detail: `Address matches US Treasury OFAC SDN digital-currency sanctions list (${sanctions.list_version})`,
+      source: "ofac_sdn",
+    });
+  }
+
+  const usdcUi = formatUnitsExact(usdcRaw, 6);
+  const decision = computeWalletDecision({
+    chain: "solana",
+    address,
+    sanctions,
+    flags,
+    usdcUi,
+    canPay: usdcAtaInitialized && usdcRaw >= 1000n,
+    readyToReceive: usdcAtaInitialized,
+  });
+
   return {
     ok: true,
     chain: "solana" as const,
     network: SOLANA_NETWORK_CAIP2,
     address,
     resolved_from_name: null,
+    verdict: decision.verdict,
+    summary: decision.summary,
+    sanctions,
     anchor: {
       slot,
     },
@@ -857,7 +984,7 @@ async function analyzeSolanaWallet(address: string) {
       ata_initialized: usdcAtaInitialized,
       decimals: 6,
       raw: usdcRaw.toString(),
-      ui: formatUnitsExact(usdcRaw, 6),
+      ui: usdcUi,
     },
     token_holdings: holdings.slice(0, 25),
     total_nonzero_spl_holdings: holdings.length,

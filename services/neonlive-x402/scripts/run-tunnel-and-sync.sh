@@ -86,7 +86,7 @@ sync_live_url() {
       schema: "neonlive.x402.endpoint.v1",
       service: "neonlive-x402",
       name: "NeonLive Agent Intelligence API",
-      version: "1.2.1",
+      version: "1.3.0",
       base_url: $base_url,
       mirror_tunnel_url: $mirror_url,
       updated_at: $updated_at,
@@ -131,9 +131,11 @@ sync_live_url() {
       discovery: {
         landing: ($base_url + "/"),
         health: ($base_url + "/health"),
+        preview_index: ($base_url + "/api/v1/preview"),
         llms_txt: ($base_url + "/llms.txt"),
         x402_manifest: ($base_url + "/.well-known/x402.json"),
         x402_manifest_alias: ($base_url + "/.well-known/x402"),
+        x402_trust: ($base_url + "/.well-known/x402-trust.txt"),
         receipt_key: ($base_url + "/.well-known/receipt-key.json"),
         agent_card: ($base_url + "/.well-known/agent.json"),
         openapi: ($base_url + "/openapi.json"),
@@ -141,8 +143,22 @@ sync_live_url() {
       },
       endpoints: [
         {
+          path: "/api/v1/preflight",
+          url: ($base_url + "/api/v1/preflight"),
+          preview_url: ($base_url + "/api/v1/preview/preflight"),
+          has_sample: true,
+          method: "GET",
+          auth: "x402",
+          price_usd: "0.003",
+          amount_usdc_atomic: "3000",
+          query_params: ["url=<x402_url>", "wallet=<evm_or_sol_wallet>"],
+          summary: "Pre-payment x402 endpoint safety & US Treasury OFAC SDN wallet/domain preflight (PASS/CAUTION/BLOCK)"
+        },
+        {
           path: "/api/v1/token-risk",
           url: ($base_url + "/api/v1/token-risk"),
+          preview_url: ($base_url + "/api/v1/preview/token-risk"),
+          has_sample: true,
           method: "GET",
           auth: "x402",
           price_usd: "0.01",
@@ -153,16 +169,20 @@ sync_live_url() {
         {
           path: "/api/v1/wallet-intel",
           url: ($base_url + "/api/v1/wallet-intel"),
+          preview_url: ($base_url + "/api/v1/preview/wallet-intel"),
+          has_sample: true,
           method: "GET",
           auth: "x402",
           price_usd: "0.005",
           amount_usdc_atomic: "5000",
           query_params: ["chain=base|solana", "address=<wallet_or_ens_or_basename>"],
-          summary: "Block/slot-anchored Base & Solana wallet balance, ENS/Basename, x402 readiness & contract posture analyzer"
+          summary: "Block/slot-anchored Base & Solana wallet balance, ENS/Basename, OFAC SDN screening & x402 readiness analyzer"
         },
         {
           path: "/api/v1/audit-compaction",
           url: ($base_url + "/api/v1/audit-compaction"),
+          preview_url: ($base_url + "/api/v1/preview/audit-compaction"),
+          has_sample: true,
           method: "POST",
           auth: "x402",
           price_usd: "0.005",
@@ -173,6 +193,8 @@ sync_live_url() {
         {
           path: "/api/v1/extract",
           url: ($base_url + "/api/v1/extract"),
+          preview_url: ($base_url + "/api/v1/preview/extract"),
+          has_sample: true,
           method: "GET",
           auth: "x402",
           price_usd: "0.005",
@@ -183,6 +205,8 @@ sync_live_url() {
         {
           path: "/api/v1/verify-endpoint",
           url: ($base_url + "/api/v1/verify-endpoint"),
+          preview_url: ($base_url + "/api/v1/preview/verify-endpoint"),
+          has_sample: true,
           method: "GET",
           auth: "x402",
           price_usd: "0.005",
@@ -229,8 +253,8 @@ sync_live_url() {
     fi
   ) 9>"$SURGE_LOCK"
 
-  # 5. Trigger PayAI Bazaar discovery probe via /verify on all 5 paid routes
-  for item in "/api/v1/token-risk:10000" "/api/v1/wallet-intel:5000" "/api/v1/audit-compaction:5000" "/api/v1/extract:5000" "/api/v1/verify-endpoint:5000"; do
+  # 5. Trigger PayAI Bazaar discovery probe via /verify on all 6 paid routes
+  for item in "/api/v1/preflight:3000" "/api/v1/token-risk:10000" "/api/v1/wallet-intel:5000" "/api/v1/audit-compaction:5000" "/api/v1/extract:5000" "/api/v1/verify-endpoint:5000"; do
     route_path="${item%%:*}"
     amt="${item##*:}"
     valid_before="$(( $(date +%s) + 300 ))"

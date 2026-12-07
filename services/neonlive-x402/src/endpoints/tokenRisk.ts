@@ -23,6 +23,102 @@ export interface RiskFlag {
   source: string;
 }
 
+export type TokenVerdict = "PASS" | "CAUTION" | "BLOCK";
+
+const TOKEN_RISK_CACHE_TTL_MS = 60_000;
+const TOKEN_RISK_CACHE_MAX = 256;
+const tokenRiskCache = new Map<string, { expiresAt: number; value: unknown }>();
+
+function readTokenRiskCache<T extends Record<string, unknown>>(key: string): T | null {
+  const entry = tokenRiskCache.get(key);
+  if (!entry) return null;
+  if (entry.expiresAt <= Date.now()) {
+    tokenRiskCache.delete(key);
+    return null;
+  }
+  return { ...(entry.value as T), cached: true };
+}
+
+function writeTokenRiskCache(key: string, value: unknown): void {
+  if (tokenRiskCache.size >= TOKEN_RISK_CACHE_MAX) {
+    const firstKey = tokenRiskCache.keys().next().value;
+    if (firstKey) tokenRiskCache.delete(firstKey);
+  }
+  tokenRiskCache.set(key, { expiresAt: Date.now() + TOKEN_RISK_CACHE_TTL_MS, value });
+}
+
+function computeTokenDecision(params: {
+  chain: "base" | "solana";
+  symbol: string | null;
+  riskScore: number;
+  flags: RiskFlag[];
+  isValidToken: boolean;
+  honeypotRisk: boolean | null;
+  rugged: boolean | null;
+  dex: DexPairSummary | null;
+}): {
+  verdict: TokenVerdict;
+  can_trade: boolean;
+  honeypot_risk: boolean | null;
+  liquidity_flag: "adequate" | "low" | "none" | "unknown";
+  summary: string;
+} {
+  const hasCritical = params.flags.some((f) => f.severity === "critical");
+  const hasHigh = params.flags.some((f) => f.severity === "high");
+
+  let liquidityFlag: "adequate" | "low" | "none" | "unknown" = "unknown";
+  if (params.dex) {
+    if (params.dex.pairs_found === 0) {
+      liquidityFlag = "none";
+    } else if (params.dex.liquidity_usd !== null && params.dex.liquidity_usd < 10_000) {
+      liquidityFlag = "low";
+    } else if (params.dex.liquidity_usd !== null) {
+      liquidityFlag = "adequate";
+    }
+  }
+
+  let verdict: TokenVerdict = "PASS";
+  if (hasCritical || params.riskScore >= 60 || params.honeypotRisk === true || params.rugged === true) {
+    verdict = "BLOCK";
+  } else if (hasHigh || params.riskScore >= 20) {
+    verdict = "CAUTION";
+  }
+
+  const canTrade =
+    params.isValidToken &&
+    verdict !== "BLOCK" &&
+    params.honeypotRisk !== true &&
+    params.rugged !== true &&
+    liquidityFlag !== "none";
+
+  const label = params.symbol ? `${params.symbol} (${params.chain})` : `${params.chain} token`;
+  const topCodes = params.flags
+    .filter((f) => f.severity === "critical" || f.severity === "high" || f.severity === "medium")
+    .slice(0, 3)
+    .map((f) => f.code);
+
+  let summary: string;
+  if (verdict === "BLOCK") {
+    summary = `BLOCK: ${label} failed safety checks (risk_score=${params.riskScore}; flags=${topCodes.join(", ") || "critical_risk"}).`;
+  } else if (verdict === "CAUTION") {
+    summary = `CAUTION: ${label} has moderate/elevated risk signals (risk_score=${params.riskScore}; flags=${topCodes.join(", ") || "review_flags"}).`;
+  } else {
+    const liqText =
+      params.dex?.liquidity_usd != null
+        ? `~$${Math.round(params.dex.liquidity_usd).toLocaleString("en-US")} DEX liquidity`
+        : "no severe risk flags";
+    summary = `PASS: ${label} appears safe to trade (risk_score=${params.riskScore}, ${liqText}).`;
+  }
+
+  return {
+    verdict,
+    can_trade: canTrade,
+    honeypot_risk: params.honeypotRisk,
+    liquidity_flag: liquidityFlag,
+    summary,
+  };
+}
+
 const EIP1967_IMPL_SLOT =
   "0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc";
 const EIP1967_ADMIN_SLOT =
@@ -106,7 +202,7 @@ async function callBaseRpcBatch(
     try {
       const res = await fetch(rpcUrl, {
         method: "POST",
-        signal: AbortSignal.timeout(7000),
+        signal: AbortSignal.timeout(4500),
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(
           calls.map((c) => ({ jsonrpc: "2.0", id: c.id, method: c.method, params: c.params }))
@@ -145,7 +241,7 @@ async function callSolanaRpc<T>(
     try {
       const res = await fetch(rpcUrl, {
         method: "POST",
-        signal: AbortSignal.timeout(7000),
+        signal: AbortSignal.timeout(4500),
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
       });
@@ -190,7 +286,7 @@ async function fetchDexScreener(
     const res = await fetch(
       `https://api.dexscreener.com/latest/dex/tokens/${encodeURIComponent(address)}`,
       {
-        signal: AbortSignal.timeout(6000),
+        signal: AbortSignal.timeout(3500),
         headers: { Accept: "application/json" },
       }
     );
@@ -278,7 +374,12 @@ export async function analyzeTokenRisk(chainRaw?: string, addressRaw?: string) {
         "Base address must be a 40-hex-character 0x-prefixed EVM address"
       );
     }
-    return analyzeBaseToken(address);
+    const cacheKey = `base:${address.toLowerCase()}`;
+    const cached = readTokenRiskCache<Awaited<ReturnType<typeof analyzeBaseToken>>>(cacheKey);
+    if (cached) return cached;
+    const fresh = await analyzeBaseToken(address);
+    writeTokenRiskCache(cacheKey, fresh);
+    return fresh;
   }
 
   if (!/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(address)) {
@@ -287,7 +388,12 @@ export async function analyzeTokenRisk(chainRaw?: string, addressRaw?: string) {
       "Solana mint address must be a valid base58 public key (32-44 chars)"
     );
   }
-  return analyzeSolanaToken(address);
+  const cacheKey = `solana:${address}`;
+  const cached = readTokenRiskCache<Awaited<ReturnType<typeof analyzeSolanaToken>>>(cacheKey);
+  if (cached) return cached;
+  const fresh = await analyzeSolanaToken(address);
+  writeTokenRiskCache(cacheKey, fresh);
+  return fresh;
 }
 
 async function analyzeBaseToken(address: string) {
@@ -312,7 +418,7 @@ async function analyzeBaseToken(address: string) {
     const t0 = performance.now();
     try {
       const res = await fetch(`https://sourcify.dev/server/v2/contract/8453/${address}`, {
-        signal: AbortSignal.timeout(5500),
+        signal: AbortSignal.timeout(3500),
         headers: { Accept: "application/json" },
       });
       const latency = Math.round(performance.now() - t0);
@@ -356,7 +462,7 @@ async function analyzeBaseToken(address: string) {
       const res = await fetch(
         `https://api.gopluslabs.io/api/v1/token_security/8453?contract_addresses=${lowerAddr}`,
         {
-          signal: AbortSignal.timeout(6500),
+          signal: AbortSignal.timeout(4000),
           headers: { Accept: "application/json" },
         }
       );
@@ -565,6 +671,20 @@ async function analyzeBaseToken(address: string) {
   }
 
   const clampedScore = Math.min(100, riskScore);
+  const honeypotRisk =
+    goplusSummary && typeof goplusSummary.is_honeypot === "boolean"
+      ? (goplusSummary.is_honeypot as boolean)
+      : null;
+  const decision = computeTokenDecision({
+    chain: "base",
+    symbol,
+    riskScore: clampedScore,
+    flags,
+    isValidToken: isContract,
+    honeypotRisk,
+    rugged: null,
+    dex: dexOut.data,
+  });
 
   return {
     ok: true,
@@ -572,6 +692,11 @@ async function analyzeBaseToken(address: string) {
     network: "eip155:8453",
     address,
     analyzed_at: new Date().toISOString(),
+    verdict: decision.verdict,
+    summary: decision.summary,
+    can_trade: decision.can_trade,
+    honeypot_risk: decision.honeypot_risk,
+    liquidity_flag: decision.liquidity_flag,
     risk_score: clampedScore,
     risk_level: scoreToLevel(clampedScore),
     risk_flags: flags,
@@ -646,7 +771,7 @@ async function analyzeSolanaToken(mintAddress: string) {
       const res = await fetch(
         `https://api.rugcheck.xyz/v1/tokens/${encodeURIComponent(mintAddress)}/report`,
         {
-          signal: AbortSignal.timeout(7000),
+          signal: AbortSignal.timeout(4000),
           headers: { Accept: "application/json" },
         }
       );
@@ -927,6 +1052,16 @@ async function analyzeSolanaToken(mintAddress: string) {
   }
 
   const clampedScore = Math.min(100, riskScore);
+  const decision = computeTokenDecision({
+    chain: "solana",
+    symbol: rugcheckOut.data?.symbol ?? null,
+    riskScore: clampedScore,
+    flags,
+    isValidToken: isMintAccount,
+    honeypotRisk: rugcheckOut.data?.rugged ?? null,
+    rugged: rugcheckOut.data?.rugged ?? null,
+    dex: dexOut.data,
+  });
 
   return {
     ok: true,
@@ -934,6 +1069,11 @@ async function analyzeSolanaToken(mintAddress: string) {
     network: "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp",
     address: mintAddress,
     analyzed_at: new Date().toISOString(),
+    verdict: decision.verdict,
+    summary: decision.summary,
+    can_trade: decision.can_trade,
+    honeypot_risk: decision.honeypot_risk,
+    liquidity_flag: decision.liquidity_flag,
     risk_score: clampedScore,
     risk_level: scoreToLevel(clampedScore),
     risk_flags: flags,

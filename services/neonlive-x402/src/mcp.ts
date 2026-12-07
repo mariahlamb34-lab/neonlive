@@ -6,6 +6,7 @@ import { PAID_ROUTES } from "./x402.js";
 const SUPPORTED_PROTOCOL_VERSION = "2025-03-26";
 
 const ENDPOINT_ENUM = [
+  "/api/v1/preflight",
   "/api/v1/token-risk",
   "/api/v1/extract",
   "/api/v1/verify-endpoint",
@@ -13,11 +14,20 @@ const ENDPOINT_ENUM = [
   "/api/v1/audit-compaction",
 ];
 
+const PREVIEW_SLUG_ENUM = [
+  "preflight",
+  "token-risk",
+  "wallet-intel",
+  "audit-compaction",
+  "extract",
+  "verify-endpoint",
+];
+
 export const MCP_TOOLS = [
   {
     name: "get_x402_catalog",
     description:
-      "Return the live NeonLive Agent Intelligence x402 API catalog (all 5 paid routes), endpoint pricing in USDC (Base & Solana), Ed25519 receipt signer public key, and PayAI facilitator details.",
+      "Return the live NeonLive Agent Intelligence x402 API catalog (all 6 paid routes + free /api/v1/preview/* samples), endpoint pricing in USDC (Base & Solana), Ed25519 receipt signer public key, and PayAI facilitator details.",
     inputSchema: {
       type: "object",
       properties: {},
@@ -35,9 +45,26 @@ export const MCP_TOOLS = [
     },
   },
   {
+    name: "preview_x402_sample",
+    description:
+      "Fetch a free ($0, <10ms, zero upstream calls) realistic signed sample response from /api/v1/preview/{slug} so agents can inspect exact JSON schemas before paying.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        slug: {
+          type: "string",
+          enum: PREVIEW_SLUG_ENUM,
+          description:
+            "Optional route slug ('preflight', 'token-risk', 'wallet-intel', 'audit-compaction', 'extract', or 'verify-endpoint'). Omit to return the preview index.",
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
     name: "quote_x402_call",
     description:
-      "Get the canonical x402 v2 PAYMENT-REQUIRED challenge, atomic USDC amount, and PayAI Bazaar schema for any of NeonLive's 5 paid endpoints without triggering settlement.",
+      "Get the canonical x402 v2 PAYMENT-REQUIRED challenge, atomic USDC amount, and PayAI Bazaar schema for any of NeonLive's 6 paid endpoints without triggering settlement.",
     inputSchema: {
       type: "object",
       properties: {
@@ -58,7 +85,13 @@ export const MCP_TOOLS = [
         },
         url: {
           type: "string",
-          description: "For /api/v1/extract or /api/v1/verify-endpoint: public http(s) URL",
+          description:
+            "For /api/v1/preflight, /api/v1/extract, or /api/v1/verify-endpoint: public http(s) URL",
+        },
+        wallet: {
+          type: "string",
+          description:
+            "For /api/v1/preflight: optional 0x EVM or base58 Solana wallet address for US Treasury OFAC SDN screening",
         },
       },
       required: ["endpoint"],
@@ -68,7 +101,7 @@ export const MCP_TOOLS = [
   {
     name: "call_x402_endpoint",
     description:
-      "Invoke any paid NeonLive x402 endpoint (/api/v1/token-risk, /api/v1/wallet-intel, /api/v1/audit-compaction, /api/v1/extract, or /api/v1/verify-endpoint). Omit payment_signature to receive the HTTP 402 PAYMENT-REQUIRED challenge; supply a signed base64 PAYMENT-SIGNATURE (x402 v2) or X-PAYMENT (x402 v1) payload to verify, execute (with pre-settle SSRF/input validation), settle via PayAI, and receive an Ed25519 signed execution receipt.",
+      "Invoke any paid NeonLive x402 endpoint (/api/v1/preflight, /api/v1/token-risk, /api/v1/wallet-intel, /api/v1/audit-compaction, /api/v1/extract, or /api/v1/verify-endpoint). Omit payment_signature to receive the HTTP 402 PAYMENT-REQUIRED challenge; supply a signed base64 PAYMENT-SIGNATURE (x402 v2) or X-PAYMENT (x402 v1) payload to verify, execute (with pre-settle SSRF/input validation), settle via PayAI, and receive an Ed25519 signed execution receipt.",
     inputSchema: {
       type: "object",
       properties: {
@@ -89,7 +122,13 @@ export const MCP_TOOLS = [
         },
         url: {
           type: "string",
-          description: "For /api/v1/extract or /api/v1/verify-endpoint: public http(s) URL",
+          description:
+            "For /api/v1/preflight, /api/v1/extract, or /api/v1/verify-endpoint: public http(s) URL",
+        },
+        wallet: {
+          type: "string",
+          description:
+            "For /api/v1/preflight: optional 0x EVM or base58 Solana wallet address for US Treasury OFAC SDN screening",
         },
         raw_events: {
           description: "For /api/v1/audit-compaction: JSONL string or array of raw event objects/lines",
@@ -168,6 +207,12 @@ function buildPaidEndpointRequestSpec(
   if (endpoint === "/api/v1/token-risk" || endpoint === "/api/v1/wallet-intel") {
     if (typeof args.chain === "string" && args.chain) u.searchParams.set("chain", args.chain);
     if (typeof args.address === "string" && args.address) u.searchParams.set("address", args.address);
+    return { url: u.toString(), endpoint, method: "GET" };
+  }
+
+  if (endpoint === "/api/v1/preflight") {
+    if (typeof args.url === "string" && args.url) u.searchParams.set("url", args.url);
+    if (typeof args.wallet === "string" && args.wallet) u.searchParams.set("wallet", args.wallet);
     return { url: u.toString(), endpoint, method: "GET" };
   }
 
@@ -307,7 +352,7 @@ export function createMcpHandlers(app: Hono) {
             version: SERVICE_VERSION,
           },
           instructions:
-            `NeonLive Agent Intelligence MCP server (v${SERVICE_VERSION}). Use get_x402_catalog or quote_x402_call for free x402 pricing & schemas, call_x402_endpoint with an x402 PAYMENT-SIGNATURE (dual-rail Base USDC eip155:8453 + Solana USDC solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp active) to run paid token risk, wallet intelligence, bidirectional compaction & reverse claim-grounding auditing, SSRF-safe extraction, or endpoint diagnostics, and verify_execution_receipt to cryptographically verify Ed25519 receipts.`,
+            `NeonLive Agent Intelligence MCP server (v${SERVICE_VERSION}). Use get_x402_catalog, preview_x402_sample, or quote_x402_call for free x402 pricing, realistic sample payloads & schemas; call_x402_endpoint with an x402 PAYMENT-SIGNATURE (dual-rail Base USDC eip155:8453 + Solana USDC solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp active) to run pre-payment x402 & OFAC SDN preflight ($0.003), token risk, wallet intelligence, bidirectional compaction & reverse claim-grounding auditing, SSRF-safe extraction, or endpoint diagnostics; and verify_execution_receipt to cryptographically verify Ed25519 receipts.`,
         })
       );
     }
@@ -351,6 +396,24 @@ export function createMcpHandlers(app: Hono) {
         const data = await res.json();
         return c.json(
           jsonRpcResult(id, {
+            content: [{ type: "text", text: JSON.stringify(data, null, 2) }],
+            structuredContent: data,
+          })
+        );
+      }
+
+      if (toolName === "preview_x402_sample") {
+        const slug = typeof args.slug === "string" && args.slug.trim() ? args.slug.trim() : "";
+        const previewPath = slug ? `/api/v1/preview/${encodeURIComponent(slug)}` : "/api/v1/preview";
+        const res = await app.request(
+          new Request(`${baseUrl}${previewPath}`, {
+            headers: { Host: hostHeader, Accept: "application/json" },
+          })
+        );
+        const data = await res.json();
+        return c.json(
+          jsonRpcResult(id, {
+            isError: res.status >= 400,
             content: [{ type: "text", text: JSON.stringify(data, null, 2) }],
             structuredContent: data,
           })
