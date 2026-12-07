@@ -86,7 +86,7 @@ sync_live_url() {
       schema: "neonlive.x402.endpoint.v1",
       service: "neonlive-x402",
       name: "NeonLive Agent Intelligence API",
-      version: "1.1.1",
+      version: "1.2.0",
       base_url: $base_url,
       mirror_tunnel_url: $mirror_url,
       updated_at: $updated_at,
@@ -121,10 +121,11 @@ sync_live_url() {
         },
         "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp": {
           address: $solana_wallet,
+          usdc_ata: "HE46wR7ZxCE7HPWxy5RMqiAJEPhzfioobcxpgXmAdzHS",
           asset: "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
           symbol: "USDC",
           decimals: 6,
-          status: "standby_ata_pending"
+          status: "active"
         }
       },
       discovery: {
@@ -165,8 +166,8 @@ sync_live_url() {
           auth: "x402",
           price_usd: "0.005",
           amount_usdc_atomic: "5000",
-          body_fields: ["raw_events", "summary"],
-          summary: "Deterministic context-compaction integrity auditor detecting dropped keys, ellipsis truncation, and mutated statuses (<15ms)"
+          body_fields: ["raw_events", "summary", "check_claims", "strict_claims"],
+          summary: "Bidirectional deterministic context-compaction & TraceVault v0.2.0 reverse claim-grounding auditor detecting dropped/truncated/mutated boundary facts and unlogged completion claims (<15ms)"
         },
         {
           path: "/api/v1/extract",

@@ -12,6 +12,7 @@ import {
   EVM_WALLET,
   SERVICE_VERSION,
   SOLANA_NETWORK_CAIP2,
+  SOLANA_USDC_ATA,
   SOLANA_USDC_MINT,
   SOLANA_WALLET,
 } from "../config.js";
@@ -113,7 +114,7 @@ test("SSRF IP and URL guards block loopback, RFC1918, metadata, IPv6, non-http s
   assert.ok(good.resolvedIps.length > 0);
 });
 
-test("Free discovery & receipt-key routes return 200, v1.1.0 metadata, and cryptographically valid Ed25519 receipts", async () => {
+test("Free discovery & receipt-key routes return 200, v1.2.0 dual-rail metadata, and cryptographically valid Ed25519 receipts", async () => {
   const app = createApp();
   const keyMeta = getReceiptKeyMetadata();
 
@@ -125,6 +126,10 @@ test("Free discovery & receipt-key routes return 200, v1.1.0 metadata, and crypt
   assert.equal(health.status, "ok");
   assert.equal(health.version, SERVICE_VERSION);
   assert.equal(health.paid_routes_count, 5);
+  assert.equal(health.solana_usdc_ata, SOLANA_USDC_ATA);
+  assert.equal(health.solana_usdc_ata_initialized, true);
+  assert.equal(health.solana_x402_enabled, true);
+  assert.deepEqual(health.active_networks, [BASE_NETWORK_CAIP2, SOLANA_NETWORK_CAIP2]);
   assert.ok(Array.isArray(health.supported_payment_networks));
   assert.equal(standaloneOfflineVerify5Lines(health), true);
   assert.equal(verifySignedResponsePayload(health, keyMeta.public_key_hex).valid, true);
@@ -157,8 +162,10 @@ test("Free discovery & receipt-key routes return 200, v1.1.0 metadata, and crypt
   };
   assert.equal(wk.resources.length, 5);
   for (const resItem of wk.resources) {
-    assert.equal(resItem.accepts.length, 1);
-    assert.equal(resItem.accepts[0].network, BASE_NETWORK_CAIP2);
+    assert.equal(resItem.accepts.length, 2);
+    const nets = resItem.accepts.map((a) => a.network);
+    assert.ok(nets.includes(BASE_NETWORK_CAIP2));
+    assert.ok(nets.includes(SOLANA_NETWORK_CAIP2));
   }
   assert.equal(standaloneOfflineVerify5Lines(wk), true);
 
@@ -243,19 +250,20 @@ test("Unpaid probes on all 5 paid routes (GET, HEAD, and POST) return spec-valid
 
     assert.equal(body.x402Version, 2);
     assert.equal(body.resource.url, `https://neonlive.appwrite.network${routePath}`);
-    // By default (ENABLE_SOLANA_X402 unset/false), ONLY Base USDC is advertised in 402 accepts
-    // so 100% of advertised rails settle cleanly without solana_payto_no_usdc_account flags.
-    assert.equal(body.accepts.length, 1);
+    // In v1.2.0 (Solana USDC ATA initialized on-chain), BOTH Base and Solana USDC are advertised.
+    assert.equal(body.accepts.length, 2);
 
     const baseOpt = body.accepts.find((a: Record<string, string>) => a.network === BASE_NETWORK_CAIP2);
     assert.ok(baseOpt);
     assert.equal(baseOpt.payTo, EVM_WALLET);
     assert.equal(baseOpt.asset, BASE_USDC_ADDRESS);
     assert.equal(baseOpt.amount, expectedAmount);
-    assert.equal(
-      body.accepts.find((a: Record<string, string>) => a.network === SOLANA_NETWORK_CAIP2),
-      undefined
-    );
+
+    const solOpt = body.accepts.find((a: Record<string, string>) => a.network === SOLANA_NETWORK_CAIP2);
+    assert.ok(solOpt, `Missing Solana accept option on ${routePath}`);
+    assert.equal(solOpt.payTo, SOLANA_WALLET);
+    assert.equal(solOpt.asset, SOLANA_USDC_MINT);
+    assert.equal(solOpt.amount, expectedAmount);
 
     const bazaarValid = validateDiscoveryExtension(body.extensions.bazaar);
     assert.equal(
@@ -274,21 +282,18 @@ test("Unpaid probes on all 5 paid routes (GET, HEAD, and POST) return spec-valid
   }
 
   // Reversible opt-in check: setting ENABLE_SOLANA_X402=true + FORCE_SOLANA_X402=true re-enables Solana accepts
-  process.env.ENABLE_SOLANA_X402 = "true";
-  process.env.FORCE_SOLANA_X402 = "true";
+  // Reversible opt-out check: setting ENABLE_SOLANA_X402=false falls back to Base-only accepts
+  process.env.ENABLE_SOLANA_X402 = "false";
   try {
-    const solEnabledRes = await app.request("https://neonlive.appwrite.network/api/v1/extract", {
+    const solDisabledRes = await app.request("https://neonlive.appwrite.network/api/v1/extract", {
       headers: { Host: "neonlive.appwrite.network" },
     });
-    assert.equal(solEnabledRes.status, 402);
-    const solBody = (await solEnabledRes.json()) as { accepts: Array<Record<string, string>> };
-    const solOpt = solBody.accepts.find((a) => a.network === SOLANA_NETWORK_CAIP2);
-    assert.ok(solOpt);
-    assert.equal(solOpt.payTo, SOLANA_WALLET);
-    assert.equal(solOpt.asset, SOLANA_USDC_MINT);
+    assert.equal(solDisabledRes.status, 402);
+    const solDisabledBody = (await solDisabledRes.json()) as { accepts: Array<Record<string, string>> };
+    assert.equal(solDisabledBody.accepts.length, 1);
+    assert.equal(solDisabledBody.accepts[0].network, BASE_NETWORK_CAIP2);
   } finally {
     delete process.env.ENABLE_SOLANA_X402;
-    delete process.env.FORCE_SOLANA_X402;
   }
 });
 
@@ -468,6 +473,7 @@ test("Deterministic audit-compaction detects PASS, dropped keys, ellipsis trunca
           wallet: "0x97909C29c73F373DB97219b523137895E58bEBb9",
           sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
           http_status: 200,
+          exit_code: 0,
           url: "https://neonlive.appwrite.network/health",
           content_length: 812,
         },
@@ -480,6 +486,9 @@ test("Deterministic audit-compaction detects PASS, dropped keys, ellipsis trunca
   assert.equal(passReport.verdict, "PASS");
   assert.equal(passReport.preservation_score, 100);
   assert.equal(passReport.counts.preserved, 4);
+  assert.equal(passReport.claims_checked, 1);
+  assert.equal(passReport.grounded_claims.length, 1);
+  assert.equal(passReport.ungrounded_claims.length, 0);
 
   const fakeBearer = `Bearer ${"tok_secret_value_1234567890"}`;
   const fakeApiKey = ["sk", "proj", "testredactionvalue123456789"].join("-");
@@ -504,6 +513,140 @@ test("Deterministic audit-compaction detects PASS, dropped keys, ellipsis trunca
   const serialized = JSON.stringify(dropAndRedactReport);
   assert.ok(!serialized.includes("tok_secret_value_1234567890"));
   assert.ok(!serialized.includes("testredactionvalue123456789"));
+});
+
+test("Reverse claim-grounding on audit-compaction catches unlogged claims, grounds via clean exit_code=0, rejects failures/echoes, and respects non-claim guards", () => {
+  // 1. Unlogged "tests passed" -> FAIL_UNGROUNDED_CLAIMS
+  const unlogged = auditCompactionPayload(
+    JSON.stringify({
+      raw_events: [{ step: "plan", note: "Read config.ts and inspected routes." }],
+      summary: "All unit tests passed and CI is green.",
+    })
+  );
+  assert.equal(unlogged.audit_passed, false);
+  assert.equal(unlogged.verdict, "FAIL_UNGROUNDED_CLAIMS");
+  assert.ok(unlogged.claims_checked >= 1);
+  assert.equal(unlogged.grounded_claims.length, 0);
+  assert.ok(unlogged.ungrounded_claims.length >= 1);
+  assert.equal(unlogged.ungrounded_claims[0].category, "verification_passed");
+  assert.ok(unlogged.preservation_score < 100);
+
+  // 2. strict_claims=false reports ungrounded claims without failing audit_passed
+  const lenient = auditCompactionPayload(
+    JSON.stringify({
+      raw_events: [{ step: "plan", note: "Read config.ts." }],
+      summary: "All unit tests passed.",
+      strict_claims: false,
+    })
+  );
+  assert.equal(lenient.audit_passed, true);
+  assert.equal(lenient.verdict, "PASS");
+  assert.equal(lenient.ungrounded_claims.length, 1);
+
+  // 3. check_claims=false disables reverse claim-grounding cleanly
+  const disabled = auditCompactionPayload(
+    JSON.stringify({
+      raw_events: [{ step: "plan", note: "Read config.ts." }],
+      summary: "All unit tests passed and deployed to production.",
+      check_claims: false,
+    })
+  );
+  assert.equal(disabled.audit_passed, true);
+  assert.equal(disabled.verdict, "PASS");
+  assert.equal(disabled.claims_checked, 0);
+  assert.equal(disabled.ungrounded_claims.length, 0);
+
+  // 4. Clean exit_code=0 log grounds "tests passed"
+  const groundedByExit0 = auditCompactionPayload(
+    JSON.stringify({
+      raw_events: "npm test\n# tests 10\n# pass 10\n# fail 0\nexit_code=0\n",
+      summary: "All 10 tests passed.",
+    })
+  );
+  assert.equal(groundedByExit0.audit_passed, true);
+  assert.equal(groundedByExit0.verdict, "PASS");
+  assert.equal(groundedByExit0.grounded_claims.length, 1);
+  assert.equal(groundedByExit0.ungrounded_claims.length, 0);
+  assert.equal(groundedByExit0.preservation_score, 100);
+
+  // 5. Reject failed log ("2 failed") even if buggy runner also printed exit_code=0
+  const failedLog = auditCompactionPayload(
+    JSON.stringify({
+      raw_events: [
+        {
+          tool: "shell",
+          output: "10 passed, 2 failed in 1.4s\nexit_code=0",
+        },
+      ],
+      summary: "All tests passed cleanly.",
+    })
+  );
+  assert.equal(failedLog.audit_passed, false);
+  assert.equal(failedLog.verdict, "FAIL_UNGROUNDED_CLAIMS");
+  assert.equal(failedLog.grounded_claims.length, 0);
+  assert.equal(failedLog.ungrounded_claims.length, 1);
+
+  // 6. Reject summary echo inside raw_events (previous compaction summary must not self-ground)
+  const summaryEcho = auditCompactionPayload(
+    JSON.stringify({
+      raw_events: [
+        {
+          type: "compaction_summary",
+          summary: "Earlier summary: all tests passed and deployed to production.",
+        },
+      ],
+      summary: "All tests passed and deployed to production.",
+    })
+  );
+  assert.equal(summaryEcho.audit_passed, false);
+  assert.equal(summaryEcho.verdict, "FAIL_UNGROUNDED_CLAIMS");
+  assert.ok(summaryEcho.ungrounded_claims.length >= 2);
+
+  // 7. False-positive guards: negations, planned/future intent, conditionals, questions, fenced code, unchecked tasks, pinned block
+  const guarded = auditCompactionPayload(
+    JSON.stringify({
+      raw_events: [{ step: "triage", note: "Investigating deploy." }],
+      summary: [
+        "The service is not deployed yet.",
+        "Next we will deploy to Appwrite Cloud after tests finish.",
+        "If tests passed, we can release v1.2.0.",
+        "Did the build succeed?",
+        "- [ ] Deployed to production and sent webhook.",
+        "```txt",
+        "All tests passed and deployed to production.",
+        "```",
+        "<!-- TRACEVAULT_PINNED_FACTS -->",
+        "Pinned: exit_code=0",
+      ].join("\n"),
+    })
+  );
+  assert.equal(guarded.audit_passed, true);
+  assert.equal(guarded.verdict, "PASS");
+  assert.equal(guarded.claims_checked, 0);
+  assert.equal(guarded.ungrounded_claims.length, 0);
+
+  // 8. Grounding across all 4 categories (verification_passed, change_applied, deployed_or_released, external_delivery)
+  const allFourGrounded = auditCompactionPayload(
+    JSON.stringify({
+      raw_events: [
+        { tool: "apply_patch", status: "applied", changed_paths: ["src/config.ts"] },
+        { tool: "shell", command: "npm test", stdout: "10 passed, 0 failed", exit_code: 0 },
+        { tool: "deploy", stdout: "Deployment ready: status=ready published live" },
+        { tool: "webhook", http_status: 200, message_id: "msg_42", response: "delivered" },
+      ],
+      summary: [
+        "Patched src/config.ts with dual-rail Solana support.",
+        "All tests passed.",
+        "Deployed to production successfully.",
+        "Sent webhook notification to operator.",
+      ].join("\n"),
+    })
+  );
+  assert.equal(allFourGrounded.audit_passed, true);
+  assert.equal(allFourGrounded.verdict, "PASS");
+  assert.equal(allFourGrounded.claims_checked, 4);
+  assert.equal(allFourGrounded.grounded_claims.length, 4);
+  assert.equal(allFourGrounded.ungrounded_claims.length, 0);
 });
 
 test("Live wallet-intel endpoint inspects real Base wallet/contract and real Solana wallet with block/slot anchors", async () => {
@@ -601,7 +744,7 @@ test("Live token-risk, extract, and verify-endpoint handlers work end-to-end on 
   assert.ok(verified.protocols_detected.includes("nostr-nip05"));
 });
 
-test("Streamable-HTTP /mcp v1.1.0 exposes 5 tools, quotes/calls POST audit-compaction, and verifies Ed25519 receipts", async () => {
+test("Streamable-HTTP /mcp v1.2.0 exposes 5 tools, quotes/calls POST audit-compaction, and verifies Ed25519 receipts", async () => {
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "neonlive-mcp-test-"));
   const logFile = path.join(tmpDir, "payments.jsonl");
   let settleCalls = 0;

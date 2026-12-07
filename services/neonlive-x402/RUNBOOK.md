@@ -1,4 +1,4 @@
-# NeonLive x402 Paid Agent Intelligence API (`v1.1.1`) — Operational Runbook
+# NeonLive x402 Paid Agent Intelligence API (`v1.2.0`) — Operational Runbook
 
 ## 1. Overview & Live Discovery Coordinates
 
@@ -21,9 +21,9 @@
 | Network (x402 v2 CAIP-2 / v1) | Asset (USDC) | Receiving Wallet (`payTo`) | Operational Status |
 |---|---|---|---|
 | `eip155:8453` / `base` | `0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913` | `0x97909C29c73F373DB97219b523137895E58bEBb9` | **Active (`accepts[0]`)** — `$0.00` seller gas via EIP-3009 `transferWithAuthorization` |
-| `solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp` / `solana` | `EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v` | `JiqN3jgac6Ks2FBikd6Zk2svgBfQ9xFzrx7m2oduQBq` | **Standby (`ENABLE_SOLANA_X402=false` default)** — gated until SPL USDC ATA is initialized on-chain so 100% of advertised `402` rails settle without `solana_payto_no_usdc_account` warnings |
+| `solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp` / `solana` | `EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v` | `JiqN3jgac6Ks2FBikd6Zk2svgBfQ9xFzrx7m2oduQBq` | **Active (`accepts[1]`, `ENABLE_SOLANA_X402=true`)** — USDC ATA `HE46wR7ZxCE7HPWxy5RMqiAJEPhzfioobcxpgXmAdzHS` initialized on-chain (finalized slot `478431518`) |
 
-## 3. Endpoints & Pricing (`v1.1.1`)
+## 3. Endpoints & Pricing (`v1.2.0`)
 
 ### Free Discovery & Health Endpoints (`HTTP 200`)
 - `GET /` — HTML human landing page or signed machine-readable JSON reference (`Accept: application/json`)
@@ -44,8 +44,8 @@
 2. `GET /api/v1/wallet-intel?chain=base|solana&address=<wallet_or_ens_or_basename>` — **`$0.005 USDC` (`5000` atomic)**
    - **Base:** Exact block-anchored ETH + ERC-20 (`USDC`, `WETH`, `cbBTC`, `EURC`, `AERO`) balances, nonce, pure-TS EIP-137 `.eth` / `.base.eth` resolution, EOA vs EIP-7702 vs EIP-1967 smart-wallet classification, x402 buyer readiness, and hygiene flags.
    - **Solana:** Exact slot-anchored SOL + SPL Token / Token-2022 portfolio, USDC ATA existence & x402 buyer readiness, recent signature activity, and hygiene flags.
-3. `POST /api/v1/audit-compaction` (`{"raw_events": ..., "summary": "..."}`) — **`$0.005 USDC` (`5000` atomic)**
-   - Pure deterministic (`<15ms`, zero external calls, secret-redacting) context-compaction integrity auditor detecting dropped idempotency keys, SHA-256 digests, wallet/tx hashes, URLs, `0x1234...abcd` ellipsis truncation, Levenshtein typos, and contradicted HTTP/exit statuses, returning `verdict`, `preservation_score`, and `pinned_prompt_block`.
+3. `POST /api/v1/audit-compaction` (`{"raw_events": ..., "summary": "...", "check_claims": true, "strict_claims": true}`) — **`$0.005 USDC` (`5000` atomic)**
+   - Pure deterministic (`<15ms`, zero external calls, `512 KB` cap, secret-redacting) bidirectional context-compaction integrity & TraceVault v0.2.0 reverse claim-grounding auditor detecting dropped/truncated/mutated boundary facts AND unlogged positive completion claims (`verification_passed`, `change_applied`, `deployed_or_released`, `external_delivery`), returning `verdict`, `preservation_score`, `claims_checked`, `grounded_claims`, `ungrounded_claims`, and `pinned_prompt_block`.
 4. `GET /api/v1/extract?url=<https_url>` — **`$0.005 USDC` (`5000` atomic)**
    - Strictly SSRF-safe URL-to-GitHub-Flavored-Markdown extractor returning title, canonical URL, HTTP status, validated redirect chain, byte/word counts, origin `/llms.txt` check, and clean Markdown.
 5. `GET /api/v1/verify-endpoint?url=<https_url>` — **`$0.005 USDC` (`5000` atomic)**

@@ -108,6 +108,16 @@ export const MCP_TOOLS = [
           type: "boolean",
           description: "For /api/v1/audit-compaction: strict non-critical drop check",
         },
+        check_claims: {
+          type: "boolean",
+          description:
+            "For /api/v1/audit-compaction: enable TraceVault v0.2.0 reverse claim-grounding pass (default true)",
+        },
+        strict_claims: {
+          type: "boolean",
+          description:
+            "For /api/v1/audit-compaction: fail verdict when ungrounded claims exist (default true)",
+        },
         payment_signature: {
           type: "string",
           description: "Base64-encoded x402 v2 PAYMENT-SIGNATURE (or v1 X-PAYMENT) payload",
@@ -167,6 +177,8 @@ function buildPaidEndpointRequestSpec(
     if (args.summary !== undefined) bodyObj.summary = args.summary;
     if (args.min_severity !== undefined) bodyObj.min_severity = args.min_severity;
     if (args.strict !== undefined) bodyObj.strict = args.strict;
+    if (args.check_claims !== undefined) bodyObj.check_claims = args.check_claims;
+    if (args.strict_claims !== undefined) bodyObj.strict_claims = args.strict_claims;
     return {
       url: u.toString(),
       endpoint,
@@ -295,7 +307,7 @@ export function createMcpHandlers(app: Hono) {
             version: SERVICE_VERSION,
           },
           instructions:
-            `NeonLive Agent Intelligence MCP server (v${SERVICE_VERSION}). Use get_x402_catalog or quote_x402_call for free x402 pricing & schemas, call_x402_endpoint with an x402 PAYMENT-SIGNATURE (Base USDC eip155:8453 active; Solana standby upon ATA activation) to run paid token risk, wallet intelligence, compaction boundary-fact auditing, SSRF-safe extraction, or endpoint diagnostics, and verify_execution_receipt to cryptographically verify Ed25519 receipts.`,
+            `NeonLive Agent Intelligence MCP server (v${SERVICE_VERSION}). Use get_x402_catalog or quote_x402_call for free x402 pricing & schemas, call_x402_endpoint with an x402 PAYMENT-SIGNATURE (dual-rail Base USDC eip155:8453 + Solana USDC solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp active) to run paid token risk, wallet intelligence, bidirectional compaction & reverse claim-grounding auditing, SSRF-safe extraction, or endpoint diagnostics, and verify_execution_receipt to cryptographically verify Ed25519 receipts.`,
         })
       );
     }

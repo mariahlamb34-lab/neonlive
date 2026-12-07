@@ -350,10 +350,19 @@ export const PAID_ROUTES: Record<string, PaidRouteSpec> = {
     method: "POST",
     priceUsd: "0.005",
     amountAtomic: "5000",
-    summary: "Deterministic agent context-compaction & boundary-fact loss/mutation auditor",
+    summary:
+      "Bidirectional deterministic context-compaction, boundary-fact loss/mutation & reverse claim-grounding auditor",
     description:
-      "Pure deterministic (<15ms, zero external calls) compaction-loss & hallucination auditor modeled on TraceVault. Redacts secrets, extracts non-summarizable boundary facts (wallets, tx hashes, SHA-256/BLAKE3 digests, idempotency keys, HTTP status/byte boundaries, non-zero exit codes) from raw_events, and verifies whether a compacted summary preserved, truncated (e.g. 0x1234...abcd), mutated, or dropped them. Includes an Ed25519 signed execution receipt.",
-    tags: ["audit", "compaction", "verification", "memory", "guardrails", "agent-safety"],
+      "Pure deterministic (<15ms, zero external calls, 512 KB cap) bidirectional compaction-loss & reverse claim-grounding auditor ported from TraceVault v0.2.0. Forward pass redacts secrets, extracts non-summarizable boundary facts (wallets, tx hashes, SHA-256/BLAKE3 digests, idempotency keys, HTTP status/byte boundaries, exit codes) and flags dropped, ellipsis-truncated (0x1234...abcd), or mutated facts. Reverse claim-grounding pass catches unlogged completion claims ('tests passed', 'deployed', 'fixed', 'sent') with false-positive guards for negations, conditionals, future intent, and failure logs. Includes an Ed25519 signed execution receipt.",
+    tags: [
+      "audit",
+      "compaction",
+      "claim-grounding",
+      "verification",
+      "memory",
+      "guardrails",
+      "agent-safety",
+    ],
     exampleBody: {
       raw_events: [
         {
@@ -400,6 +409,16 @@ export const PAID_ROUTES: Record<string, PaidRouteSpec> = {
             type: "boolean",
             description: "Flag non-critical dropped facts as WARN_DROPPED_FACTS when true",
           },
+          check_claims: {
+            type: "boolean",
+            description:
+              "Enable TraceVault v0.2.0 reverse claim-grounding pass on positive completion claims (default true)",
+          },
+          strict_claims: {
+            type: "boolean",
+            description:
+              "Fail audit verdict (FAIL_UNGROUNDED_CLAIMS) when any positive claim lacks log/fact evidence (default true)",
+          },
         },
         required: ["raw_events", "summary"],
       },
@@ -410,11 +429,15 @@ export const PAID_ROUTES: Record<string, PaidRouteSpec> = {
           verdict: "FAIL_MUTATED_FACTS",
           preservation_score: 33.33,
           total_facts_checked: 3,
+          claims_checked: 1,
           counts: {
             preserved: 1,
             mutated_or_truncated: 1,
             dropped: 1,
             critical_violations: 2,
+            claims_checked: 1,
+            grounded_claims: 1,
+            ungrounded_claims: 0,
           },
           findings: [
             {
@@ -427,6 +450,17 @@ export const PAID_ROUTES: Record<string, PaidRouteSpec> = {
               severity: "critical",
             },
           ],
+          grounded_claims: [
+            {
+              claim: "Settled",
+              category: "external_delivery",
+              snippet: "Settled idem_pay_20261207_01 for 0x9790...EBb9",
+              evidence_source: "pinned_fact",
+              evidence_ref:
+                "fact:idempotency_key:idempotency_key=idem_pay_20261207_01@raw_events[0]",
+            },
+          ],
+          ungrounded_claims: [],
           pinned_prompt_block:
             "<!-- PINNED BOUNDARY FACTS (DO NOT SUMMARIZE OR TRUNCATE) -->\n- [CRITICAL] wallet_or_tx.payer: `0x97909C29c73F373DB97219b523137895E58bEBb9`",
           compute_ms: 1.4,
@@ -438,14 +472,17 @@ export const PAID_ROUTES: Record<string, PaidRouteSpec> = {
             audit_passed: { type: "boolean" },
             verdict: {
               type: "string",
-              enum: ["PASS", "WARN_DROPPED_FACTS", "FAIL_MUTATED_FACTS"],
+              enum: ["PASS", "WARN_DROPPED_FACTS", "FAIL_MUTATED_FACTS", "FAIL_UNGROUNDED_CLAIMS"],
             },
             preservation_score: { type: "number" },
             events_scanned: { type: "integer" },
             secrets_redacted_count: { type: "integer" },
             total_facts_checked: { type: "integer" },
+            claims_checked: { type: "integer" },
             counts: { type: "object" },
             findings: { type: "array" },
+            grounded_claims: { type: "array" },
+            ungrounded_claims: { type: "array" },
             pinned_prompt_block: { type: "string" },
             compute_ms: { type: "number" },
             receipt: { type: "object" },
@@ -456,8 +493,11 @@ export const PAID_ROUTES: Record<string, PaidRouteSpec> = {
             "verdict",
             "preservation_score",
             "total_facts_checked",
+            "claims_checked",
             "counts",
             "findings",
+            "grounded_claims",
+            "ungrounded_claims",
             "pinned_prompt_block",
           ],
         },

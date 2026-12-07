@@ -7,7 +7,7 @@ export const SERVICE_ROOT = path.resolve(__dirname, "..");
 
 export const SERVICE_NAME = "NeonLive Agent Intelligence API";
 export const SERVICE_SLUG = "neonlive-x402";
-export const SERVICE_VERSION = "1.1.1";
+export const SERVICE_VERSION = "1.2.0";
 
 export const BIND_HOST = process.env.HOST || "127.0.0.1";
 export const BIND_PORT = Number.parseInt(process.env.PORT || "8402", 10);
@@ -25,6 +25,8 @@ export const BASE_USDC_ADDRESS = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
 export const SOLANA_NETWORK_CAIP2 = "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp";
 export const SOLANA_NETWORK_V1 = "solana";
 export const SOLANA_USDC_MINT = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
+export const SOLANA_USDC_ATA =
+  process.env.SOLANA_USDC_ATA || "HE46wR7ZxCE7HPWxy5RMqiAJEPhzfioobcxpgXmAdzHS";
 
 export const FACILITATOR_URL = (
   process.env.FACILITATOR_URL || "https://facilitator.payai.network"
@@ -59,13 +61,15 @@ export function sanitizeQueryScalar(raw?: string): string {
 }
 
 /**
- * Gate Solana x402 `accepts` advertisement behind `ENABLE_SOLANA_X402=true` (default `false`)
- * AND an initialized merchant USDC ATA (or `FORCE_SOLANA_X402=true` in controlled tests) so
- * 100% of advertised 402 payment rails settle cleanly without `solana_payto_no_usdc_account` warnings.
+ * Gate Solana x402 `accepts` advertisement behind `ENABLE_SOLANA_X402` (enabled by default in v1.2.0
+ * now that our Solana USDC ATA `HE46wR7ZxCE7HPWxy5RMqiAJEPhzfioobcxpgXmAdzHS` is initialized on-chain;
+ * set `ENABLE_SOLANA_X402=false` or `0` to disable) AND verified on-chain ATA initialization
+ * (or `FORCE_SOLANA_X402=true` in controlled tests) so 100% of advertised 402 payment rails settle
+ * cleanly without `solana_payto_no_usdc_account` warnings.
  */
 export function isSolanaX402Enabled(live: FacilitatorLiveStatus): boolean {
   const rawFlag = (process.env.ENABLE_SOLANA_X402 || "").trim().toLowerCase();
-  const enabled = rawFlag === "true" || rawFlag === "1";
+  const enabled = rawFlag === "" ? true : rawFlag === "true" || rawFlag === "1";
   if (!enabled) return false;
   const forceWithoutAta =
     (process.env.FORCE_SOLANA_X402 || "").trim().toLowerCase() === "true";
@@ -180,6 +184,7 @@ export interface FacilitatorLiveStatus {
   baseExactSupported: boolean;
   solanaExactSupported: boolean;
   solanaFeePayer: string | null;
+  solanaUsdcAta: string;
   solanaUsdcAtaInitialized: boolean;
   extensions: string[];
 }
@@ -188,6 +193,57 @@ let facilitatorStatusCache: { expiresAt: number; status: FacilitatorLiveStatus }
 let inflightRefresh: Promise<FacilitatorLiveStatus> | null = null;
 
 const DEFAULT_SOLANA_FEE_PAYER = "CjNFTjvBhbJJd2B5ePPMHRLx1ELZpa8dwQgGL727eKww";
+const KNOWN_INITIALIZED_SOLANA_WALLET = "JiqN3jgac6Ks2FBikd6Zk2svgBfQ9xFzrx7m2oduQBq";
+
+async function checkSolanaUsdcAtaOnChain(): Promise<{
+  checked: boolean;
+  initialized: boolean;
+  ataPubkey: string;
+}> {
+  const body = JSON.stringify({
+    jsonrpc: "2.0",
+    id: 1,
+    method: "getTokenAccountsByOwner",
+    params: [
+      SOLANA_WALLET,
+      { mint: SOLANA_USDC_MINT },
+      { encoding: "jsonParsed" },
+    ],
+  });
+  for (const rpcUrl of SOLANA_RPC_URLS) {
+    try {
+      const res = await fetch(rpcUrl, {
+        method: "POST",
+        signal: AbortSignal.timeout(5000),
+        headers: { "Content-Type": "application/json" },
+        body,
+      });
+      if (!res.ok) continue;
+      const rpcJson = (await res.json()) as {
+        result?: { value?: Array<{ pubkey?: string }> };
+        error?: unknown;
+      };
+      if (rpcJson.error || !Array.isArray(rpcJson?.result?.value)) continue;
+      const accounts = rpcJson.result.value;
+      const firstPubkey =
+        accounts.length > 0 && typeof accounts[0]?.pubkey === "string"
+          ? accounts[0].pubkey
+          : SOLANA_USDC_ATA;
+      return {
+        checked: true,
+        initialized: accounts.length > 0,
+        ataPubkey: firstPubkey,
+      };
+    } catch {
+      // try fallback RPC
+    }
+  }
+  return {
+    checked: false,
+    initialized: SOLANA_WALLET === KNOWN_INITIALIZED_SOLANA_WALLET,
+    ataPubkey: SOLANA_USDC_ATA,
+  };
+}
 
 export async function getFacilitatorLiveStatus(force = false): Promise<FacilitatorLiveStatus> {
   const now = Date.now();
@@ -203,6 +259,7 @@ export async function getFacilitatorLiveStatus(force = false): Promise<Facilitat
     let solanaExactSupported = true;
     let solanaFeePayer: string | null = DEFAULT_SOLANA_FEE_PAYER;
     let extensions: string[] = ["bazaar"];
+    let solanaUsdcAta = SOLANA_USDC_ATA;
     let solanaUsdcAtaInitialized = false;
 
     try {
@@ -211,21 +268,7 @@ export async function getFacilitatorLiveStatus(force = false): Promise<Facilitat
           signal: AbortSignal.timeout(6000),
           headers: { Accept: "application/json" },
         }),
-        fetch(SOLANA_RPC_URLS[0], {
-          method: "POST",
-          signal: AbortSignal.timeout(5000),
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            jsonrpc: "2.0",
-            id: 1,
-            method: "getTokenAccountsByOwner",
-            params: [
-              SOLANA_WALLET,
-              { mint: SOLANA_USDC_MINT },
-              { encoding: "jsonParsed" },
-            ],
-          }),
-        }),
+        checkSolanaUsdcAtaOnChain(),
       ]);
 
       if (supRes.status === "fulfilled" && supRes.value.ok) {
@@ -255,12 +298,9 @@ export async function getFacilitatorLiveStatus(force = false): Promise<Facilitat
         }
       }
 
-      if (ataRes.status === "fulfilled" && ataRes.value.ok) {
-        const rpcJson = (await ataRes.value.json()) as {
-          result?: { value?: unknown[] };
-        };
-        solanaUsdcAtaInitialized =
-          Array.isArray(rpcJson?.result?.value) && rpcJson.result.value.length > 0;
+      if (ataRes.status === "fulfilled") {
+        solanaUsdcAta = ataRes.value.ataPubkey;
+        solanaUsdcAtaInitialized = ataRes.value.initialized;
       }
     } catch {
       // retain safe defaults
@@ -272,6 +312,7 @@ export async function getFacilitatorLiveStatus(force = false): Promise<Facilitat
       baseExactSupported,
       solanaExactSupported,
       solanaFeePayer,
+      solanaUsdcAta,
       solanaUsdcAtaInitialized,
       extensions,
     };

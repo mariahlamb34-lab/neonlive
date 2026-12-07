@@ -14,6 +14,7 @@ import {
   SERVICE_SLUG,
   SERVICE_VERSION,
   SOLANA_NETWORK_CAIP2,
+  SOLANA_USDC_ATA,
   SOLANA_USDC_MINT,
   SOLANA_WALLET,
 } from "./config.js";
@@ -86,7 +87,7 @@ function renderLandingHtml(baseUrl: string): string {
   </div>
 
   <div class="card">
-    <h2>Paid x402 Endpoints (USDC on Base Mainnet)</h2>
+    <h2>Paid x402 Endpoints (Dual-Rail USDC on Base &amp; Solana Mainnet)</h2>
     <table>
       <thead><tr><th>Endpoint</th><th>Price</th><th>Capability</th></tr></thead>
       <tbody>${routesRows}</tbody>
@@ -97,7 +98,7 @@ function renderLandingHtml(baseUrl: string): string {
     <h2>Payment Rails &amp; Ed25519 Receipt Signer</h2>
     <ul>
       <li><strong>Base Mainnet (Active in x402 <code>accepts</code>):</strong> <code>${BASE_NETWORK_CAIP2}</code> — USDC <code>${BASE_USDC_ADDRESS}</code> &rarr; <code>${EVM_WALLET}</code></li>
-      <li><strong>Solana Mainnet (Standby — ready upon USDC ATA activation):</strong> <code>${SOLANA_NETWORK_CAIP2}</code> — USDC <code>${SOLANA_USDC_MINT}</code> &rarr; <code>${SOLANA_WALLET}</code></li>
+      <li><strong>Solana Mainnet (Active in x402 <code>accepts</code>):</strong> <code>${SOLANA_NETWORK_CAIP2}</code> — USDC <code>${SOLANA_USDC_MINT}</code> &rarr; <code>${SOLANA_WALLET}</code> (USDC ATA <code>${SOLANA_USDC_ATA}</code>)</li>
       <li><strong>Facilitator:</strong> <code>${FACILITATOR_URL}</code></li>
       <li><strong>Ed25519 Receipt Signer Pubkey:</strong> <code>${keyMeta.public_key_hex}</code></li>
     </ul>
@@ -157,8 +158,10 @@ function buildServiceDirectoryJson(
         symbol: "USDC",
         decimals: 6,
         pay_to: SOLANA_WALLET,
+        usdc_ata: liveStatus.solanaUsdcAta || SOLANA_USDC_ATA,
+        solana_usdc_ata_initialized: liveStatus.solanaUsdcAtaInitialized,
         fee_payer: liveStatus.solanaFeePayer,
-        recommended: false,
+        recommended: isSolanaX402Enabled(liveStatus),
         advertised_in_402_accepts: isSolanaX402Enabled(liveStatus),
         ready: isSolanaX402Enabled(liveStatus),
         note: isSolanaX402Enabled(liveStatus)
@@ -247,6 +250,10 @@ export function createApp(
     const reqHost = c.req.header("x-forwarded-host") || c.req.header("host");
     const baseUrl = resolvePublicBaseUrl(reqHost);
     const live = await getFacilitatorLiveStatus();
+    const solanaEnabled = isSolanaX402Enabled(live);
+    const activeNetworks = solanaEnabled
+      ? [BASE_NETWORK_CAIP2, SOLANA_NETWORK_CAIP2]
+      : [BASE_NETWORK_CAIP2];
     const keyMeta = getReceiptKeyMetadata();
     const u = new URL(c.req.url);
     const payload = {
@@ -259,6 +266,10 @@ export function createApp(
       base_url: baseUrl,
       stable_manifest_url: PRESENCE_ENDPOINT_MANIFEST,
       paid_routes_count: Object.keys(PAID_ROUTES).length,
+      solana_usdc_ata: live.solanaUsdcAta || SOLANA_USDC_ATA,
+      solana_usdc_ata_initialized: live.solanaUsdcAtaInitialized,
+      solana_x402_enabled: solanaEnabled,
+      active_networks: activeNetworks,
       receipt_signing: {
         schema: "neonlive.receipt.v1",
         algorithm: keyMeta.algorithm,
@@ -290,11 +301,13 @@ export function createApp(
           scheme: "exact",
           asset: SOLANA_USDC_MINT,
           pay_to: SOLANA_WALLET,
+          usdc_ata: live.solanaUsdcAta || SOLANA_USDC_ATA,
+          solana_usdc_ata: live.solanaUsdcAta || SOLANA_USDC_ATA,
           fee_payer: live.solanaFeePayer,
           solana_usdc_ata_initialized: live.solanaUsdcAtaInitialized,
-          advertised_in_402_accepts: isSolanaX402Enabled(live),
-          status: isSolanaX402Enabled(live) ? "active" : "standby_ata_pending",
-          recommended: false,
+          advertised_in_402_accepts: solanaEnabled,
+          status: solanaEnabled ? "active" : "standby_ata_pending",
+          recommended: solanaEnabled,
         },
       ],
     };
@@ -352,8 +365,9 @@ export function createApp(
 2. Sign an \`exact\` USDC authorization and retry with \`PAYMENT-SIGNATURE\` (x402 v2) or \`X-PAYMENT\` (x402 v1).
 3. Input validation & SSRF checks execute BEFORE settlement—invalid inputs return 400/403 without charging your wallet.
 4. Every 200 JSON response includes \`receipt\` (\`schema: "neonlive.receipt.v1"\`) and \`X-NeonLive-Receipt-Sig\` signed with Ed25519 key \`${keyMeta.key_id}\`, verifiable offline in 5 lines of Node or Python.
-5. Active Settlement Network (100% settleable in \`402\` \`accepts\`): Base Mainnet (\`${BASE_NETWORK_CAIP2}\`), USDC \`${BASE_USDC_ADDRESS}\`, payTo \`${EVM_WALLET}\` ($0 gas via EIP-3009).
-6. Standby Wallet (ready upon USDC ATA activation via \`ENABLE_SOLANA_X402=true\`): Solana Mainnet (\`${SOLANA_NETWORK_CAIP2}\`), USDC \`${SOLANA_USDC_MINT}\`, payTo \`${SOLANA_WALLET}\`.
+5. Active Settlement Networks (dual-rail in \`402\` \`accepts\`):
+   - Base Mainnet (\`${BASE_NETWORK_CAIP2}\`): USDC \`${BASE_USDC_ADDRESS}\`, payTo \`${EVM_WALLET}\` ($0 gas via EIP-3009).
+   - Solana Mainnet (\`${SOLANA_NETWORK_CAIP2}\`): USDC \`${SOLANA_USDC_MINT}\`, payTo \`${SOLANA_WALLET}\`, initialized USDC ATA \`${SOLANA_USDC_ATA}\`.
 
 ## Paid Endpoints
 
@@ -384,9 +398,9 @@ export function createApp(
 
 ### 5. POST ${baseUrl}/api/v1/audit-compaction
 - Price: $0.005 USDC (5000 atomic units)
-- Purpose: Deterministic (<15ms, zero external calls) context-compaction & boundary-fact loss/mutation auditor modeled on TraceVault.
-- Input JSON body: \`{ "raw_events": [...], "summary": "...", "min_severity": "high", "strict": false }\` (up to 512 KB).
-- Returns: \`verdict\` (\`PASS\` | \`WARN_DROPPED_FACTS\` | \`FAIL_MUTATED_FACTS\`), \`preservation_score\`, per-fact findings (catching \`0x1234...abcd\` ellipsis truncation, edit-distance typos, dropped idempotency keys/hashes, and contradicted HTTP/exit codes), and a ready-to-inject \`pinned_prompt_block\`.
+- Purpose: Bidirectional deterministic (<15ms, zero external calls) context-compaction boundary-fact auditor + TraceVault v0.2.0 reverse claim-grounding pass.
+- Input JSON body: \`{ "raw_events": [...], "summary": "...", "min_severity": "high", "strict": false, "check_claims": true, "strict_claims": true }\` (up to 512 KB).
+- Returns: \`verdict\` (\`PASS\` | \`WARN_DROPPED_FACTS\` | \`FAIL_MUTATED_FACTS\` | \`FAIL_UNGROUNDED_CLAIMS\`), \`preservation_score\`, forward per-fact findings (catching \`0x1234...abcd\` ellipsis truncation, edit-distance typos, dropped idempotency keys/hashes, and contradicted HTTP/exit codes), reverse claim-grounding (\`claims_checked\`, \`grounded_claims\`, \`ungrounded_claims\` across \`verification_passed\`, \`change_applied\`, \`deployed_or_released\`, \`external_delivery\`), and a ready-to-inject \`pinned_prompt_block\`.
 `;
     c.header("Content-Type", "text/plain; charset=utf-8");
     return c.body(text, 200);
@@ -551,6 +565,8 @@ export function createApp(
                       summary: { type: "string" },
                       min_severity: { type: "string", enum: ["critical", "high", "info"] },
                       strict: { type: "boolean" },
+                      check_claims: { type: "boolean", default: true },
+                      strict_claims: { type: "boolean", default: true },
                     },
                     required: ["raw_events", "summary"],
                   },
@@ -661,10 +677,10 @@ export function createApp(
         },
         {
           id: "compaction-loss-auditor",
-          name: "Context-Compaction Boundary-Fact Loss & Mutation Auditor",
+          name: "Bidirectional Context-Compaction & Reverse Claim-Grounding Auditor",
           description:
-            "Deterministic <15ms TraceVault auditor verifying that compacted agent summaries did not drop, truncate (0x1234...abcd), or mutate wallets, hashes, idempotency keys, or exit/HTTP codes ($0.005 USDC via x402).",
-          tags: ["audit", "compaction", "memory", "verification", "x402"],
+            "Deterministic <15ms TraceVault v0.2.0 bidirectional auditor verifying that compacted agent summaries did not drop, truncate (0x1234...abcd), or mutate wallets, hashes, idempotency keys, or exit/HTTP codes AND grounding positive completion claims ('tests passed', 'deployed', 'fixed', 'sent') against pinned facts and raw logs ($0.005 USDC via x402).",
+          tags: ["audit", "compaction", "claim-grounding", "memory", "verification", "x402"],
           examples: ["Audit compacted handoff summary against raw tool execution events"],
         },
         {
