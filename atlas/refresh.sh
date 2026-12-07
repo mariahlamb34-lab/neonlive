@@ -29,7 +29,7 @@ fi
 
 "$PYTHON" "$ATLAS_DIR/build_site.py" --db "$ATLAS_DIR/atlas.db" --out-dir "$SITE_DIR/atlas"
 
-for f in index.html atlas.json attestation.json llms.txt report-2026-12-07.html report-2026-12-07.md report-002.html report-002.md; do
+for f in index.html atlas.json attestation.json llms.txt report-2026-12-07.html report-2026-12-07.md report-002.html report-002.md report-003.html report-003.md x402_hygiene_2026_12_07.json; do
   if [[ ! -s "$SITE_DIR/atlas/$f" ]]; then
     echo "ERROR: Missing or empty $SITE_DIR/atlas/$f" >&2
     exit 1
@@ -84,6 +84,9 @@ if [[ -d "$GHPAGES_DIR/.git" ]]; then
       "$SITE_ATLAS/report-2026-12-07.md" \
       "$SITE_ATLAS/report-002.html" \
       "$SITE_ATLAS/report-002.md" \
+      "$SITE_ATLAS/report-003.html" \
+      "$SITE_ATLAS/report-003.md" \
+      "$SITE_ATLAS/x402_hygiene_2026_12_07.json" \
       "$GH_ATLAS/"
 
     # Secret-scan generated atlas/ files before staging/pushing

@@ -243,7 +243,13 @@ def build_summary_metrics(snap: dict[str, Any]) -> dict[str, Any]:
 def create_attestation(
     out_dir: Path,
     snap: dict[str, Any],
-    artifact_names: tuple[str, ...] = ("atlas.json", "llms.txt", "report-2026-12-07.md", "report-002.md"),
+    artifact_names: tuple[str, ...] = (
+        "atlas.json",
+        "llms.txt",
+        "report-2026-12-07.md",
+        "report-002.md",
+        "report-003.md",
+    ),
     identity_file: Path = DEFAULT_IDENTITY_FILE,
 ) -> dict[str, Any]:
     priv_bytes, pubkey_hex, npub = _load_signing_identity(identity_file)

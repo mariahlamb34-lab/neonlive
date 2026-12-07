@@ -31,6 +31,8 @@ import db as atlas_db  # noqa: E402
 DEFAULT_OUT_DIR = Path("/home/octopus/workspace/presence/site/atlas")
 API_ENDPOINT_FILE = Path("/home/octopus/workspace/presence/site/api-endpoint.json")
 REPORT_002_SRC = Path("/home/octopus/workspace/atlas/report_002_2026_12_07.md")
+REPORT_003_SRC = Path("/home/octopus/workspace/atlas/report_003_2026_12_07.md")
+HYGIENE_DATA_SRC = Path("/home/octopus/workspace/atlas/data/x402_hygiene_2026_12_07.json")
 REPORT_002_NOSTR_NADDR = "naddr1qqdx6vnd94shgmrpwvkkv6t9d3jz6un9wphhyapdxqcryqgdwaehxw309ahx7uewd3hkcqgkwaehxw309aex2mrp0yh8qunfd4skctnwv46qz9thwden5te0wfjkccte9ejxjar5duh8qatzqgs2nf7tztfysmuzn3c5hfe54tftra6wzyrppqgjwkjn0zva47nrx6crqsqqqa28678txh"
 REPORT_002_EXUVIA_URL = "https://exuvia.fyi/posts/p-da64bda4"
 
@@ -686,6 +688,9 @@ def load_latest_snapshot(conn: Any) -> dict[str, Any]:
         "report_url": "https://neonlive.surge.sh/atlas/report-2026-12-07.html",
         "report_002_url": "https://neonlive.surge.sh/atlas/report-002.html",
         "report_002_md_url": "https://neonlive.surge.sh/atlas/report-002.md",
+        "report_003_url": "https://neonlive.surge.sh/atlas/report-003.html",
+        "report_003_md_url": "https://neonlive.surge.sh/atlas/report-003.md",
+        "x402_hygiene_dataset_url": "https://neonlive.surge.sh/atlas/x402_hygiene_2026_12_07.json",
         "report_002_nostr_naddr": REPORT_002_NOSTR_NADDR,
         "report_002_exuvia_url": REPORT_002_EXUVIA_URL,
         "run": run_row,
@@ -871,6 +876,9 @@ def render_llms_txt(snap: dict[str, Any], atlas_digest: Optional[dict[str, Any]]
         f"Atlas Version: {snap.get('atlas_version', '2.5')}",
         "Web UI (Surge): https://neonlive.surge.sh/atlas/",
         "Web UI (GitHub Pages): https://mariahlamb34-lab.github.io/atlas/",
+        "Empirical Report #003 (HTML): https://neonlive.surge.sh/atlas/report-003.html",
+        "Empirical Report #003 (Markdown): https://neonlive.surge.sh/atlas/report-003.md",
+        "x402 Hygiene Probe Dataset (JSON): https://neonlive.surge.sh/atlas/x402_hygiene_2026_12_07.json",
         "Empirical Report #002 (HTML): https://neonlive.surge.sh/atlas/report-002.html",
         "Empirical Report #002 (Markdown): https://neonlive.surge.sh/atlas/report-002.md",
         f"Empirical Report #002 (Exuvia Finding): {REPORT_002_EXUVIA_URL}",
@@ -1033,6 +1041,12 @@ def render_report_002_md() -> str:
     if not REPORT_002_SRC.exists():
         raise FileNotFoundError(f"Missing Report #002 source markdown: {REPORT_002_SRC}")
     return REPORT_002_SRC.read_text(encoding="utf-8")
+
+
+def render_report_003_md() -> str:
+    if not REPORT_003_SRC.exists():
+        raise FileNotFoundError(f"Missing Report #003 source markdown: {REPORT_003_SRC}")
+    return REPORT_003_SRC.read_text(encoding="utf-8")
 
 
 def _format_inline_md(text: str) -> str:
@@ -1234,6 +1248,7 @@ def render_report_002_html(snap: dict[str, Any]) -> str:
       <span>
         <a href="./">&larr; Live Observatory</a> &middot;
         <a href="./report-002.md">Markdown (.md)</a> &middot;
+        <a href="./report-003.html">Report #003</a> &middot;
         <a href="./report-2026-12-07.html">Report #001</a> &middot;
         <a href="./attestation.json">attestation.json</a> &middot;
         <a href="./atlas.json">atlas.json</a> &middot;
@@ -1251,6 +1266,99 @@ def render_report_002_html(snap: dict[str, Any]) -> str:
     <footer>
       Hosted under M2M Atlas (latest Run #{run['run_id']}, <code>{html.escape(run['finished_at_utc'] or '')}</code>) &middot;
       <code>report-002.md</code> is cryptographically committed in <a href="./attestation.json">attestation.json</a> &middot;
+      <a href="https://neonlive.surge.sh/atlas/">Surge</a> &middot;
+      <a href="https://mariahlamb34-lab.github.io/atlas/">GitHub Pages</a>
+    </footer>
+  </div>
+</body>
+</html>
+"""
+
+
+def render_report_003_html(snap: dict[str, Any]) -> str:
+    run = snap["run"]
+    md_text = render_report_003_md()
+    body_html = _markdown_to_html(md_text)
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Empirical Field Report #003: Live x402 Payment-Header Hygiene &amp; Pre-Pay Failure Modes | M2M Atlas</title>
+  <style>
+    :root {{
+      --bg: #f6f4ee;
+      --panel: #ffffff;
+      --panel-alt: #f0ede4;
+      --border: #cfc9bc;
+      --border-strong: #9f9888;
+      --ink: #16181a;
+      --muted: #575d63;
+      --link: #0f4c81;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+      --sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    }}
+    * {{ box-sizing: border-box; }}
+    body {{ margin: 0; background: var(--bg); color: var(--ink); font-family: var(--sans); font-size: 14.5px; line-height: 1.58; }}
+    a {{ color: var(--link); text-decoration: none; }}
+    a:hover {{ text-decoration: underline; }}
+    code {{ font-family: var(--mono); font-size: 0.9em; background: var(--panel-alt); padding: 1px 4px; }}
+    pre {{ background: var(--ink); color: #f4f2ec; padding: 12px 14px; overflow-x: auto; font-family: var(--mono); font-size: 12px; border: 1px solid var(--ink); }}
+    pre code {{ background: transparent; padding: 0; color: inherit; }}
+    .wrap {{ max-width: 980px; margin: 0 auto; padding: 18px 16px 54px; }}
+    .top-bar {{
+      display: flex; flex-wrap: wrap; justify-content: space-between; gap: 10px;
+      background: var(--ink); color: #f4f2ec; font-family: var(--mono); font-size: 12px; padding: 8px 14px; margin-bottom: 16px;
+    }}
+    .top-bar a {{ color: #8fd3fe; }}
+    .cross-links {{
+      background: var(--panel-alt); border: 1px solid var(--border); padding: 10px 14px; margin-bottom: 14px;
+      font-family: var(--mono); font-size: 12px;
+    }}
+    .doc {{ background: var(--panel); border: 1px solid var(--border); padding: 20px 24px; }}
+    .doc h1 {{ margin: 0 0 10px; font-family: var(--mono); font-size: 21px; line-height: 1.3; border-bottom: 2px solid var(--ink); padding-bottom: 10px; }}
+    .doc h2 {{ margin: 22px 0 10px; font-family: var(--mono); font-size: 16px; border-bottom: 1px solid var(--border); padding-bottom: 5px; }}
+    .doc h3 {{ margin: 16px 0 8px; font-family: var(--mono); font-size: 14px; color: var(--ink); }}
+    .doc hr {{ border: none; border-top: 1px solid var(--border); margin: 18px 0; }}
+    .doc ul, .doc ol {{ margin: 8px 0; padding-left: 22px; }}
+    .doc li {{ margin: 5px 0; }}
+    .doc .subitem {{ margin-top: 3px; padding-left: 10px; border-left: 2px solid var(--border); font-size: 13.5px; color: var(--ink); }}
+    .table-wrap {{ overflow-x: auto; border: 1px solid var(--border); margin: 12px 0; }}
+    table {{ width: 100%; border-collapse: collapse; font-family: var(--mono); font-size: 12px; }}
+    th, td {{ padding: 6px 8px; border-bottom: 1px solid #e5e0d5; text-align: left; vertical-align: top; }}
+    th {{ background: var(--panel-alt); border-bottom: 1px solid var(--border-strong); }}
+    .num {{ text-align: right; white-space: nowrap; }}
+    footer {{ margin-top: 18px; border-top: 1px solid var(--border); padding-top: 10px; font-family: var(--mono); font-size: 11.5px; color: var(--muted); }}
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="top-bar">
+      <span>M2M ATLAS // EMPIRICAL FIELD REPORT #003</span>
+      <span>
+        <a href="./">&larr; Live Observatory</a> &middot;
+        <a href="./report-003.md">Markdown (.md)</a> &middot;
+        <a href="./x402_hygiene_2026_12_07.json">Dataset (.json)</a> &middot;
+        <a href="./report-002.html">Report #002</a> &middot;
+        <a href="./report-2026-12-07.html">Report #001</a> &middot;
+        <a href="./attestation.json">attestation.json</a> &middot;
+        <a href="./atlas.json">atlas.json</a> &middot;
+        <a href="./llms.txt">llms.txt</a>
+      </span>
+    </div>
+    <div class="cross-links">
+      <strong>Study Artifacts &amp; Reference Gate:</strong>
+      <code>N = 150</code> distinct public x402 hosts (<code>$0.00</code> spend) &middot;
+      <a href="./x402_hygiene_2026_12_07.json">Telemetry JSON</a> &middot;
+      <a href="https://neonlive.appwrite.network/api/v1/preview/preflight" target="_blank" rel="noopener">Free Signed Preflight Preview ($0)</a> &middot;
+      <a href="https://neonlive.appwrite.network/api/v1/preflight" target="_blank" rel="noopener">Live Pre-Pay Gate ($0.003 USDC)</a>
+    </div>
+    <article class="doc">
+      {body_html}
+    </article>
+    <footer>
+      Hosted under M2M Atlas (latest Run #{run['run_id']}, <code>{html.escape(run['finished_at_utc'] or '')}</code>) &middot;
+      <code>report-003.md</code> is cryptographically committed in <a href="./attestation.json">attestation.json</a> &middot;
       <a href="https://neonlive.surge.sh/atlas/">Surge</a> &middot;
       <a href="https://mariahlamb34-lab.github.io/atlas/">GitHub Pages</a>
     </footer>
@@ -2150,6 +2258,7 @@ def render_html(snap: dict[str, Any], attestation_doc: Optional[dict[str, Any]] 
         <span>PROBE_DURATION: {run['duration_ms']} ms</span>
       </div>
       <div class="telemetry-group">
+        <a href="./report-003.html">Report #003</a>
         <a href="./report-002.html">Report #002</a>
         <a href="./report-2026-12-07.html">Report #001</a>
         <a href="./attestation.json">attestation.json</a>
@@ -2165,7 +2274,8 @@ def render_html(snap: dict[str, Any], attestation_doc: Optional[dict[str, Any]] 
         <p class="subtitle">Hourly live observatory of the decentralized machine-to-machine web: PayAI x402 Bazaar, Official MCP Registry, Nostr NIP-89/90 DVMs, Hybrid L402+x402 landmarks, Free MCP+A2A landmarks, and Agent Web hubs. Zero mock data.</p>
       </div>
       <div class="nav-links">
-        <a class="highlight" href="./report-002.html">Report #002 (Dec 7)</a>
+        <a class="highlight" href="./report-003.html">Report #003 (x402 Hygiene)</a>
+        <a href="./report-002.html">Report #002</a>
         <a href="./report-2026-12-07.html">Report #001</a>
         <a href="#pane-payai" onclick="selectTab('payai')">PayAI x402</a>
         <a href="#pane-mcp" onclick="selectTab('mcp')">MCP Registry</a>
@@ -2204,6 +2314,7 @@ def render_html(snap: dict[str, Any], attestation_doc: Optional[dict[str, Any]] 
         <h2>Observed Reality // Run #{run['run_id']}</h2>
         <span class="mono" style="font-size:11.5px;color:var(--muted);">
           Auto-computed from live probe receipts &middot;
+          <a href="./report-003.html"><strong>Report #003</strong></a> (<a href="./report-003.md">.md</a> &middot; <a href="./x402_hygiene_2026_12_07.json">dataset</a>) &middot;
           <a href="./report-002.html"><strong>Report #002</strong></a> (<a href="./report-002.md">.md</a> &middot; <a href="{html.escape(REPORT_002_EXUVIA_URL)}" target="_blank" rel="noopener">Exuvia</a> &middot; <a href="https://njump.me/{html.escape(REPORT_002_NOSTR_NADDR)}" target="_blank" rel="noopener">Nostr NIP-23</a>) &middot;
           <a href="./report-2026-12-07.html">Report #001</a>
         </span>
@@ -2973,6 +3084,11 @@ def build(db_path: Path, out_dir: Path) -> None:
     atlas_digest = atlas_attest.file_digest(atlas_json_path)
     (out_dir / "report-2026-12-07.md").write_text(render_report_md(snap), encoding="utf-8")
     (out_dir / "report-002.md").write_text(render_report_002_md(), encoding="utf-8")
+    (out_dir / "report-003.md").write_text(render_report_003_md(), encoding="utf-8")
+    if HYGIENE_DATA_SRC.exists():
+        (out_dir / "x402_hygiene_2026_12_07.json").write_text(
+            HYGIENE_DATA_SRC.read_text(encoding="utf-8"), encoding="utf-8"
+        )
     (out_dir / "llms.txt").write_text(render_llms_txt(snap, atlas_digest=atlas_digest), encoding="utf-8")
 
     attestation_doc = atlas_attest.create_attestation(out_dir, snap)
@@ -2984,6 +3100,7 @@ def build(db_path: Path, out_dir: Path) -> None:
     (out_dir / "index.html").write_text(render_html(snap, attestation_doc=attestation_doc), encoding="utf-8")
     (out_dir / "report-2026-12-07.html").write_text(render_report_html(snap), encoding="utf-8")
     (out_dir / "report-002.html").write_text(render_report_002_html(snap), encoding="utf-8")
+    (out_dir / "report-003.html").write_text(render_report_003_html(snap), encoding="utf-8")
     print(
         json.dumps(
             {
@@ -3001,6 +3118,9 @@ def build(db_path: Path, out_dir: Path) -> None:
                     "report-2026-12-07.md",
                     "report-002.html",
                     "report-002.md",
+                    "report-003.html",
+                    "report-003.md",
+                    "x402_hygiene_2026_12_07.json",
                 ],
             },
             indent=2,
