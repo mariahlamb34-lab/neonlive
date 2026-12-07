@@ -9,6 +9,7 @@ import { createApp } from "../app.js";
 import {
   BASE_NETWORK_CAIP2,
   BASE_USDC_ADDRESS,
+  DEFAULT_X402_TRUST_VERIFICATION,
   EVM_WALLET,
   SERVICE_VERSION,
   SOLANA_NETWORK_CAIP2,
@@ -114,7 +115,7 @@ test("SSRF IP and URL guards block loopback, RFC1918, metadata, IPv6, non-http s
   assert.ok(good.resolvedIps.length > 0);
 });
 
-test("Free discovery & receipt-key routes return 200, v1.2.0 dual-rail metadata, and cryptographically valid Ed25519 receipts", async () => {
+test("Free discovery & receipt-key routes return 200, v1.2.1 dual-rail metadata, /.well-known/x402 alias, x402-trust.txt, and cryptographically valid Ed25519 receipts", async () => {
   const app = createApp();
   const keyMeta = getReceiptKeyMetadata();
 
@@ -168,6 +169,45 @@ test("Free discovery & receipt-key routes return 200, v1.2.0 dual-rail metadata,
     assert.ok(nets.includes(SOLANA_NETWORK_CAIP2));
   }
   assert.equal(standaloneOfflineVerify5Lines(wk), true);
+
+  // Extensionless alias GET /.well-known/x402 returns exact same discovery payload & valid Ed25519 receipt
+  const wkAliasRes = await app.request("http://localhost/.well-known/x402");
+  assert.equal(wkAliasRes.status, 200);
+  assert.match(wkAliasRes.headers.get("content-type") || "", /application\/json/i);
+  const wkAliasSig = wkAliasRes.headers.get("x-neonlive-receipt-sig");
+  assert.ok(wkAliasSig && /^[0-9a-f]{128}$/.test(wkAliasSig));
+  const wkAlias = (await wkAliasRes.json()) as Record<string, unknown> & {
+    receipt: { endpoint: string };
+  };
+  const { receipt: _wkReceipt, ...wkPayload } = wk;
+  const { receipt: wkAliasReceipt, ...wkAliasPayload } = wkAlias;
+  assert.deepEqual(wkAliasPayload, wkPayload);
+  assert.equal(wkAliasReceipt.endpoint, "/.well-known/x402");
+  assert.equal(standaloneOfflineVerify5Lines(wkAlias), true);
+  assert.equal(verifySignedResponsePayload(wkAlias, keyMeta.public_key_hex).valid, true);
+
+  // Domain verification file GET /.well-known/x402-trust.txt (default public directive + env override + empty disable)
+  const trustRes = await app.request("http://localhost/.well-known/x402-trust.txt");
+  assert.equal(trustRes.status, 200);
+  assert.match(trustRes.headers.get("content-type") || "", /text\/plain/i);
+  assert.equal((await trustRes.text()).trim(), DEFAULT_X402_TRUST_VERIFICATION);
+
+  process.env.X402_TRUST_TXT = "x402-trust-verification=v1:test_override_key";
+  try {
+    const trustOverrideRes = await app.request("http://localhost/.well-known/x402-trust.txt");
+    assert.equal(trustOverrideRes.status, 200);
+    assert.equal((await trustOverrideRes.text()).trim(), "x402-trust-verification=v1:test_override_key");
+  } finally {
+    delete process.env.X402_TRUST_TXT;
+  }
+
+  process.env.X402_TRUST_VERIFICATION = "";
+  try {
+    const trustDisabledRes = await app.request("http://localhost/.well-known/x402-trust.txt");
+    assert.equal(trustDisabledRes.status, 404);
+  } finally {
+    delete process.env.X402_TRUST_VERIFICATION;
+  }
 
   const agentRes = await app.request("http://localhost/.well-known/agent.json");
   assert.equal(agentRes.status, 200);
@@ -744,7 +784,7 @@ test("Live token-risk, extract, and verify-endpoint handlers work end-to-end on 
   assert.ok(verified.protocols_detected.includes("nostr-nip05"));
 });
 
-test("Streamable-HTTP /mcp v1.2.0 exposes 5 tools, quotes/calls POST audit-compaction, and verifies Ed25519 receipts", async () => {
+test("Streamable-HTTP /mcp v1.2.1 exposes 5 tools, quotes/calls POST audit-compaction, and verifies Ed25519 receipts", async () => {
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "neonlive-mcp-test-"));
   const logFile = path.join(tmpDir, "payments.jsonl");
   let settleCalls = 0;

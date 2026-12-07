@@ -1,8 +1,9 @@
-import { Hono } from "hono";
+import { type Context, Hono } from "hono";
 import { cors } from "hono/cors";
 import {
   BASE_NETWORK_CAIP2,
   BASE_USDC_ADDRESS,
+  DEFAULT_X402_TRUST_VERIFICATION,
   EVM_WALLET,
   FACILITATOR_URL,
   getFacilitatorLiveStatus,
@@ -80,6 +81,7 @@ function renderLandingHtml(baseUrl: string): string {
       <li><a href="${baseUrl}/.well-known/receipt-key.json"><code>GET /.well-known/receipt-key.json</code></a> — Ed25519 public key (<code>${keyMeta.key_id}</code>) &amp; 5-line Node/Python offline verification snippets</li>
       <li><a href="${baseUrl}/llms.txt"><code>GET /llms.txt</code></a> — Agent-readable service &amp; pricing specification</li>
       <li><a href="${baseUrl}/.well-known/x402.json"><code>GET /.well-known/x402.json</code></a> — Machine-readable x402 manifest &amp; Bazaar schemas (5 routes)</li>
+      <li><a href="${baseUrl}/.well-known/x402"><code>GET /.well-known/x402</code></a> — Extensionless x402 discovery manifest alias</li>
       <li><a href="${baseUrl}/openapi.json"><code>GET /openapi.json</code></a> — OpenAPI 3.1.0 specification</li>
       <li><a href="${baseUrl}/mcp"><code>POST /mcp</code></a> — Streamable-HTTP MCP server (<code>initialize</code>, <code>tools/list</code>, <code>tools/call</code>)</li>
       <li><a href="${PRESENCE_ENDPOINT_MANIFEST}"><code>${PRESENCE_ENDPOINT_MANIFEST}</code></a> — Stable pointer to current live endpoint URL</li>
@@ -175,6 +177,8 @@ function buildServiceDirectoryJson(
       { method: "GET", path: "/.well-known/receipt-key.json", description: "Ed25519 execution-receipt public key & 5-line verification snippets" },
       { method: "GET", path: "/llms.txt", description: "Agent-readable service & pricing directory" },
       { method: "GET", path: "/.well-known/x402.json", description: "Machine-readable x402 & Bazaar resource manifest" },
+      { method: "GET", path: "/.well-known/x402", description: "Extensionless alias for the machine-readable x402 & Bazaar resource manifest" },
+      { method: "GET", path: "/.well-known/x402-trust.txt", description: "Public x402-trust.com domain ownership verification directive" },
       { method: "GET", path: "/openapi.json", description: "OpenAPI 3.1.0 schema" },
       { method: "POST", path: "/mcp", description: "Streamable-HTTP MCP JSON-RPC 2.0 endpoint" },
     ],
@@ -356,7 +360,7 @@ export function createApp(
 - Operator Presence: ${PRESENCE_SITE_URL} (Nostr NIP-05: neonlive@neonlive.surge.sh)
 - Health Status: ${baseUrl}/health
 - Ed25519 Receipt Public Key: ${baseUrl}/.well-known/receipt-key.json (${keyMeta.public_key_hex})
-- Machine x402 Manifest: ${baseUrl}/.well-known/x402.json
+- Machine x402 Manifest: ${baseUrl}/.well-known/x402.json (alias: ${baseUrl}/.well-known/x402)
 - OpenAPI 3.1 Spec: ${baseUrl}/openapi.json
 - Streamable-HTTP MCP: ${baseUrl}/mcp
 
@@ -406,8 +410,8 @@ export function createApp(
     return c.body(text, 200);
   });
 
-  // Free: GET /.well-known/x402.json
-  app.get("/.well-known/x402.json", async (c) => {
+  // Free: GET /.well-known/x402.json & GET /.well-known/x402 (alias)
+  const serveWellKnownX402 = async (c: Context) => {
     const reqHost = c.req.header("x-forwarded-host") || c.req.header("host");
     const baseUrl = resolvePublicBaseUrl(reqHost);
     const live = await getFacilitatorLiveStatus();
@@ -460,13 +464,15 @@ export function createApp(
       })),
     };
     const signed = attachSignedReceipt(payload, {
-      endpoint: "/.well-known/x402.json",
+      endpoint: u.pathname,
       method: c.req.method,
       pathWithQuery: `${u.pathname}${u.search}`,
     });
     c.header("X-NeonLive-Receipt-Sig", signed.signatureHeader);
     return c.json(signed.body);
-  });
+  };
+  app.get("/.well-known/x402.json", serveWellKnownX402);
+  app.get("/.well-known/x402", serveWellKnownX402);
 
   // Free: GET /openapi.json
   app.get("/openapi.json", (c) => {
@@ -497,6 +503,18 @@ export function createApp(
         "/llms.txt": {
           get: {
             summary: "Agent-readable service & pricing directory",
+            responses: { "200": { description: "OK" } },
+          },
+        },
+        "/.well-known/x402.json": {
+          get: {
+            summary: "Machine-readable x402 v2 resource & Bazaar schema manifest",
+            responses: { "200": { description: "OK" } },
+          },
+        },
+        "/.well-known/x402": {
+          get: {
+            summary: "Extensionless alias for /.well-known/x402.json discovery manifest",
             responses: { "200": { description: "OK" } },
           },
         },
@@ -719,6 +737,7 @@ export function createApp(
         `# LLMs & x402 Discovery`,
         `# ${baseUrl}/llms.txt`,
         `# ${baseUrl}/.well-known/x402.json`,
+        `# ${baseUrl}/.well-known/x402`,
         `# ${baseUrl}/openapi.json`,
         "",
       ].join("\n"),
@@ -775,11 +794,15 @@ export function createApp(
   });
 
   app.get("/.well-known/x402-trust.txt", (c) => {
-    const directive = (process.env.X402_TRUST_VERIFICATION || "").trim();
+    const rawEnv = process.env.X402_TRUST_VERIFICATION ?? process.env.X402_TRUST_TXT;
+    const directive = (
+      rawEnv !== undefined ? rawEnv : DEFAULT_X402_TRUST_VERIFICATION
+    ).trim();
     if (!directive) {
       return c.text("not_configured\n", 404);
     }
     c.header("Content-Type", "text/plain; charset=utf-8");
+    c.header("Cache-Control", "public, max-age=300");
     return c.body(`${directive}\n`, 200);
   });
 

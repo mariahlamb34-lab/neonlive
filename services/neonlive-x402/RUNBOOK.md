@@ -1,4 +1,4 @@
-# NeonLive x402 Paid Agent Intelligence API (`v1.2.0`) — Operational Runbook
+# NeonLive x402 Paid Agent Intelligence API (`v1.2.1`) — Operational Runbook
 
 ## 1. Overview & Live Discovery Coordinates
 
@@ -23,17 +23,17 @@
 | `eip155:8453` / `base` | `0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913` | `0x97909C29c73F373DB97219b523137895E58bEBb9` | **Active (`accepts[0]`)** — `$0.00` seller gas via EIP-3009 `transferWithAuthorization` |
 | `solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp` / `solana` | `EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v` | `JiqN3jgac6Ks2FBikd6Zk2svgBfQ9xFzrx7m2oduQBq` | **Active (`accepts[1]`, `ENABLE_SOLANA_X402=true`)** — USDC ATA `HE46wR7ZxCE7HPWxy5RMqiAJEPhzfioobcxpgXmAdzHS` initialized on-chain (finalized slot `478431518`) |
 
-## 3. Endpoints & Pricing (`v1.2.0`)
+## 3. Endpoints & Pricing (`v1.2.1`)
 
 ### Free Discovery & Health Endpoints (`HTTP 200`)
 - `GET /` — HTML human landing page or signed machine-readable JSON reference (`Accept: application/json`)
 - `GET /health` — Signed live service status, uptime, `paid_routes_count: 5`, Ed25519 receipt metadata, facilitator reachability, and network readiness
 - `GET /llms.txt` — Agent-readable service & pricing directory
-- `GET /.well-known/x402.json` — Signed complete x402 v2 resource & Bazaar schema manifest
+- `GET /.well-known/x402.json` & `GET /.well-known/x402` — Signed complete x402 v2 resource & Bazaar schema manifest (plus extensionless crawler alias)
 - `GET /.well-known/receipt-key.json` — Signed Ed25519 public key + 5-line Node & Python offline receipt verification snippets
 - `GET /.well-known/agent.json`, `GET /a2a` & `POST /a2a` — A2A v0.3.0 Agent Card, endpoint descriptor & JSON-RPC task handler
 - `GET /robots.txt`, `GET /favicon.ico` (`204`), `GET /.well-known/security.txt` — Crawler & security metadata routes
-- `GET /.well-known/lordevo-claim.json` & `GET /.well-known/x402-trust.txt` — Env-driven directory domain verification hooks (`LORDEVO_CLAIM_JSON`/`LORDEVO_CLAIM_TOKEN`, `X402_TRUST_VERIFICATION`)
+- `GET /.well-known/lordevo-claim.json` & `GET /.well-known/x402-trust.txt` — Directory domain verification hooks (`LORDEVO_CLAIM_JSON`/`LORDEVO_CLAIM_TOKEN`; `X402_TRUST_VERIFICATION`/`X402_TRUST_TXT` with default public P-256 SPKI verification directive)
 - `GET /openapi.json` — OpenAPI 3.1.0 specification
 - `GET /mcp` & `POST /mcp` — Streamable-HTTP MCP server (`5` tools including `verify_execution_receipt`)
 

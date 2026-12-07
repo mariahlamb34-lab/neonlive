@@ -7,7 +7,15 @@ export const SERVICE_ROOT = path.resolve(__dirname, "..");
 
 export const SERVICE_NAME = "NeonLive Agent Intelligence API";
 export const SERVICE_SLUG = "neonlive-x402";
-export const SERVICE_VERSION = "1.2.0";
+export const SERVICE_VERSION = "1.2.1";
+
+/**
+ * Public P-256 SPKI domain verification directive for x402-trust.com (non-secret;
+ * private key stays strictly in host-local .identities/x402_trust_provider_key.pem).
+ * Can be overridden (or disabled with "") via X402_TRUST_VERIFICATION or X402_TRUST_TXT.
+ */
+export const DEFAULT_X402_TRUST_VERIFICATION =
+  "x402-trust-verification=v1:MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEN4p97PuZfEUq9yYoiy3e7vAAUaGbbsU8gSQlRHeOIdedDJx1gV_6EUjkoU_BhVbnHoK5QWsc5axFT0u2eIhaHQ";
 
 export const BIND_HOST = process.env.HOST || "127.0.0.1";
 export const BIND_PORT = Number.parseInt(process.env.PORT || "8402", 10);

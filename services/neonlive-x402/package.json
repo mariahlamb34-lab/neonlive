@@ -1,6 +1,6 @@
 {
   "name": "neonlive-x402",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "private": true,
   "type": "module",
   "description": "NeonLive x402 Paid Agent Intelligence API (Base & Solana USDC via PayAI Facilitator)",
