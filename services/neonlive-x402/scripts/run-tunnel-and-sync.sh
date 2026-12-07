@@ -23,6 +23,8 @@ LOCAL_ORIGIN="${LOCAL_ORIGIN:-http://127.0.0.1:8402}"
 EVM_WALLET="0x97909C29c73F373DB97219b523137895E58bEBb9"
 SOLANA_WALLET="JiqN3jgac6Ks2FBikd6Zk2svgBfQ9xFzrx7m2oduQBq"
 FACILITATOR_URL="https://facilitator.payai.network"
+RECEIPT_KEY_ID="neonlive-ed25519-9f969bffc542467c"
+RECEIPT_PUBKEY="9f969bffc542467c5496edbf18bf6255377493169971aabc5f114d417e1930dd"
 
 resolve_surge_bin() {
   if [ -x "/home/octopus/.npm/_npx/23158936acd5c32d/node_modules/.bin/surge" ]; then
@@ -78,16 +80,26 @@ sync_live_url() {
     --arg evm_wallet "$EVM_WALLET" \
     --arg solana_wallet "$SOLANA_WALLET" \
     --arg facilitator "$FACILITATOR_URL" \
+    --arg receipt_key_id "$RECEIPT_KEY_ID" \
+    --arg receipt_pubkey "$RECEIPT_PUBKEY" \
     '{
       schema: "neonlive.x402.endpoint.v1",
       service: "neonlive-x402",
       name: "NeonLive Agent Intelligence API",
-      version: "1.0.0",
+      version: "1.1.0",
       base_url: $base_url,
       mirror_tunnel_url: $mirror_url,
       updated_at: $updated_at,
       protocol: "x402",
       x402_versions: [2, 1],
+      receipt_signing: {
+        schema: "neonlive.receipt.v1",
+        algorithm: "Ed25519",
+        key_id: $receipt_key_id,
+        signer_pubkey: $receipt_pubkey,
+        header: "X-NeonLive-Receipt-Sig",
+        key_url: ($base_url + "/.well-known/receipt-key.json")
+      },
       facilitator: {
         url: $facilitator,
         supported_url: ($facilitator + "/supported"),
@@ -118,6 +130,8 @@ sync_live_url() {
         health: ($base_url + "/health"),
         llms_txt: ($base_url + "/llms.txt"),
         x402_manifest: ($base_url + "/.well-known/x402.json"),
+        receipt_key: ($base_url + "/.well-known/receipt-key.json"),
+        agent_card: ($base_url + "/.well-known/agent.json"),
         openapi: ($base_url + "/openapi.json"),
         mcp: ($base_url + "/mcp")
       },
@@ -131,6 +145,26 @@ sync_live_url() {
           amount_usdc_atomic: "10000",
           query_params: ["chain=base|solana", "address=<token_or_mint>"],
           summary: "Real-time Base & Solana token/contract risk & security analyzer"
+        },
+        {
+          path: "/api/v1/wallet-intel",
+          url: ($base_url + "/api/v1/wallet-intel"),
+          method: "GET",
+          auth: "x402",
+          price_usd: "0.005",
+          amount_usdc_atomic: "5000",
+          query_params: ["chain=base|solana", "address=<wallet_or_ens_or_basename>"],
+          summary: "Block/slot-anchored Base & Solana wallet balance, ENS/Basename, x402 readiness & contract posture analyzer"
+        },
+        {
+          path: "/api/v1/audit-compaction",
+          url: ($base_url + "/api/v1/audit-compaction"),
+          method: "POST",
+          auth: "x402",
+          price_usd: "0.005",
+          amount_usdc_atomic: "5000",
+          body_fields: ["raw_events", "summary"],
+          summary: "Deterministic context-compaction integrity auditor detecting dropped keys, ellipsis truncation, and mutated statuses (<15ms)"
         },
         {
           path: "/api/v1/extract",
@@ -191,8 +225,8 @@ sync_live_url() {
     fi
   ) 9>"$SURGE_LOCK"
 
-  # 5. Trigger PayAI Bazaar discovery probe via /verify on all 3 paid routes
-  for item in "/api/v1/token-risk:10000" "/api/v1/extract:5000" "/api/v1/verify-endpoint:5000"; do
+  # 5. Trigger PayAI Bazaar discovery probe via /verify on all 5 paid routes
+  for item in "/api/v1/token-risk:10000" "/api/v1/wallet-intel:5000" "/api/v1/audit-compaction:5000" "/api/v1/extract:5000" "/api/v1/verify-endpoint:5000"; do
     route_path="${item%%:*}"
     amt="${item##*:}"
     valid_before="$(( $(date +%s) + 300 ))"

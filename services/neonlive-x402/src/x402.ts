@@ -22,21 +22,24 @@ import {
   SOLANA_WALLET,
 } from "./config.js";
 import { InputValidationError } from "./endpoints/tokenRisk.js";
+import { attachSignedReceipt } from "./receipt.js";
 import { SsrfBlockedError } from "./ssrf.js";
 
 export interface PaidRouteSpec {
   path: string;
-  method: "GET";
+  method: "GET" | "POST";
   priceUsd: string;
   amountAtomic: string;
   summary: string;
   description: string;
   tags: string[];
-  exampleQuery: string;
+  exampleQuery?: string;
+  exampleBody?: Record<string, unknown>;
   bazaarExtensions: Record<string, unknown>;
 }
 
 function buildValidatedBazaarExtension(
+  method: "GET" | "POST",
   config: Parameters<typeof declareDiscoveryExtension>[0]
 ): Record<string, unknown> {
   const declared = declareDiscoveryExtension(config) as unknown as {
@@ -45,13 +48,13 @@ function buildValidatedBazaarExtension(
       schema: Record<string, unknown>;
     };
   };
-  declared.bazaar.info.input.method = "GET";
+  declared.bazaar.info.input.method = method;
   const validation = validateDiscoveryExtension(
     declared.bazaar as Parameters<typeof validateDiscoveryExtension>[0]
   );
   if (!validation.valid) {
     throw new Error(
-      `Invalid Bazaar discovery extension: ${(validation.errors || []).join("; ")}`
+      `Invalid Bazaar discovery extension for ${method}: ${(validation.errors || []).join("; ")}`
     );
   }
   return declared as unknown as Record<string, unknown>;
@@ -65,10 +68,10 @@ export const PAID_ROUTES: Record<string, PaidRouteSpec> = {
     amountAtomic: "10000",
     summary: "Real-time Base & Solana token/contract risk & security analyzer",
     description:
-      "Deterministic on-chain + public security API token risk analysis for Base (eip155:8453) and Solana Mainnet. Inspects contract bytecode, EIP-1967/1822/1167 proxy slots, ERC-20/SPL metadata, mint & freeze authorities, top-10 holder concentration, Sourcify verification, GoPlus security flags, RugCheck summary, and DexScreener liquidity.",
+      "Deterministic on-chain + public security API token risk analysis for Base (eip155:8453) and Solana Mainnet. Inspects contract bytecode, EIP-1967/1822/1167 proxy slots, ERC-20/SPL metadata, mint & freeze authorities, top-10 holder concentration, Sourcify verification, GoPlus security flags, RugCheck summary, and DexScreener liquidity. Includes an Ed25519 signed execution receipt.",
     tags: ["security", "token-risk", "base", "solana", "defi", "smart-contracts"],
     exampleQuery: "chain=base&address=0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
-    bazaarExtensions: buildValidatedBazaarExtension({
+    bazaarExtensions: buildValidatedBazaarExtension("GET", {
       input: {
         chain: "base",
         address: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -124,6 +127,7 @@ export const PAID_ROUTES: Record<string, PaidRouteSpec> = {
             onchain: { type: "object" },
             enrichment: { type: "object" },
             sources: { type: "array" },
+            receipt: { type: "object" },
           },
           required: ["ok", "chain", "address", "risk_score", "risk_level", "risk_flags", "onchain", "sources"],
         },
@@ -137,10 +141,10 @@ export const PAID_ROUTES: Record<string, PaidRouteSpec> = {
     amountAtomic: "5000",
     summary: "SSRF-safe URL-to-clean-Markdown extractor with /llms.txt discovery",
     description:
-      "Fetches any public HTTP/HTTPS webpage (blocking loopback, RFC1918, metadata IPs, and unsafe redirects), extracts clean GitHub-flavored Markdown with absolute URLs, title, canonical URL, HTTP status, redirect chain, word/byte counts, and checks whether the origin publishes /llms.txt.",
+      "Fetches any public HTTP/HTTPS webpage (blocking loopback, RFC1918, metadata IPs, and unsafe redirects), extracts clean GitHub-flavored Markdown with absolute URLs, title, canonical URL, HTTP status, redirect chain, word/byte counts, and checks whether the origin publishes /llms.txt. Includes an Ed25519 signed execution receipt.",
     tags: ["markdown", "web-extraction", "scraper", "llms-txt", "agent-tools"],
     exampleQuery: "url=https%3A%2F%2Fexample.com",
-    bazaarExtensions: buildValidatedBazaarExtension({
+    bazaarExtensions: buildValidatedBazaarExtension("GET", {
       input: {
         url: "https://example.com",
       },
@@ -181,6 +185,7 @@ export const PAID_ROUTES: Record<string, PaidRouteSpec> = {
             word_count: { type: "integer" },
             llms_txt: { type: "object" },
             markdown: { type: "string" },
+            receipt: { type: "object" },
           },
           required: ["ok", "final_url", "http_status", "byte_count", "word_count", "llms_txt", "markdown"],
         },
@@ -194,10 +199,10 @@ export const PAID_ROUTES: Record<string, PaidRouteSpec> = {
     amountAtomic: "5000",
     summary: "Live diagnostic probe for x402, MCP, A2A, and Nostr agent endpoints",
     description:
-      "SSRF-safe live verification probe for AI agent services. Reports TLS certificate validity & expiry, HTTP status, TTFB ms, /llms.txt & /.well-known/x402.json & /.well-known/agent.json & /.well-known/nostr.json presence, parsed HTTP 402 x402 v1/v2 payment requirements, PayAI Bazaar schema validation, and actionable warnings.",
+      "SSRF-safe live verification probe for AI agent services. Reports TLS certificate validity & expiry, HTTP status, TTFB ms, /llms.txt & /.well-known/x402.json & /.well-known/agent.json & /.well-known/nostr.json presence, parsed HTTP 402 x402 v1/v2 payment requirements, PayAI Bazaar schema validation, and actionable warnings. Includes an Ed25519 signed execution receipt.",
     tags: ["x402", "mcp", "a2a", "nostr", "diagnostics", "verification"],
     exampleQuery: "url=https%3A%2F%2Fneonlive.surge.sh%2F.well-known%2Fnostr.json",
-    bazaarExtensions: buildValidatedBazaarExtension({
+    bazaarExtensions: buildValidatedBazaarExtension("GET", {
       input: {
         url: "https://neonlive.surge.sh/.well-known/nostr.json",
       },
@@ -234,8 +239,226 @@ export const PAID_ROUTES: Record<string, PaidRouteSpec> = {
             discovery: { type: "object" },
             x402: { type: ["object", "null"] },
             warnings: { type: "array" },
+            receipt: { type: "object" },
           },
           required: ["ok", "final_url", "http_status", "ttfb_ms", "tls", "protocols_detected", "warnings"],
+        },
+      },
+    }),
+  },
+  "/api/v1/wallet-intel": {
+    path: "/api/v1/wallet-intel",
+    method: "GET",
+    priceUsd: "0.005",
+    amountAtomic: "5000",
+    summary: "Block/slot-pinned Base & Solana wallet balances, holdings & x402 readiness",
+    description:
+      "Pre-flight wallet & counterparty intelligence for Base (eip155:8453, supporting 0x addresses plus .eth and .base.eth names) and Solana Mainnet. Cites exact block height/timestamp or Solana slot, native ETH/SOL & USDC balances, liquid ERC-20/SPL holdings, EOA vs EIP-7702 vs EIP-1967 smart wallet classification, x402 USDC payment readiness, and address-poisoning hygiene flags. Includes an Ed25519 signed execution receipt.",
+    tags: ["wallet", "balance", "base", "solana", "ens", "x402", "treasury"],
+    exampleQuery: "chain=base&address=0x97909C29c73F373DB97219b523137895E58bEBb9",
+    bazaarExtensions: buildValidatedBazaarExtension("GET", {
+      input: {
+        chain: "base",
+        address: "0x97909C29c73F373DB97219b523137895E58bEBb9",
+      },
+      inputSchema: {
+        properties: {
+          chain: {
+            type: "string",
+            enum: ["base", "solana"],
+            description: "Target blockchain ('base' or 'solana')",
+          },
+          address: {
+            type: "string",
+            description: "0x EVM address, .eth / .base.eth name (for Base), or base58 Solana wallet address",
+          },
+        },
+        required: ["chain", "address"],
+      },
+      output: {
+        example: {
+          ok: true,
+          chain: "base",
+          network: "eip155:8453",
+          address: "0x97909C29c73F373DB97219b523137895E58bEBb9",
+          resolved_from_name: null,
+          anchor: {
+            block_number: 39104820,
+            block_timestamp: "2026-12-07T00:00:00.000Z",
+          },
+          account: {
+            type: "eoa",
+            is_contract: false,
+            bytecode_bytes: 0,
+            tx_count: 12,
+          },
+          native_balance: { symbol: "ETH", decimals: 18, raw: "10000000000000000", ui: "0.01" },
+          usdc_balance: {
+            symbol: "USDC",
+            asset: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+            decimals: 6,
+            raw: "25000000",
+            ui: "25",
+          },
+          token_holdings: [],
+          x402_readiness: {
+            can_pay_x402_usdc: true,
+            ready_to_receive_usdc: true,
+            gasless_eip3009_supported: true,
+            calls_covered_at_0_005_usdc: 5000,
+            calls_covered_at_0_01_usdc: 2500,
+          },
+          hygiene_flags: [],
+          sources: [{ source: "base_rpc:mainnet.base.org", ok: true, latency_ms: 52 }],
+        },
+        schema: {
+          type: "object",
+          properties: {
+            ok: { type: "boolean" },
+            chain: { type: "string", enum: ["base", "solana"] },
+            network: { type: "string" },
+            address: { type: "string" },
+            anchor: { type: "object" },
+            account: { type: "object" },
+            native_balance: { type: "object" },
+            usdc_balance: { type: "object" },
+            token_holdings: { type: "array" },
+            x402_readiness: { type: "object" },
+            hygiene_flags: { type: "array" },
+            sources: { type: "array" },
+            receipt: { type: "object" },
+          },
+          required: [
+            "ok",
+            "chain",
+            "address",
+            "anchor",
+            "account",
+            "native_balance",
+            "usdc_balance",
+            "x402_readiness",
+            "hygiene_flags",
+            "sources",
+          ],
+        },
+      },
+    }),
+  },
+  "/api/v1/audit-compaction": {
+    path: "/api/v1/audit-compaction",
+    method: "POST",
+    priceUsd: "0.005",
+    amountAtomic: "5000",
+    summary: "Deterministic agent context-compaction & boundary-fact loss/mutation auditor",
+    description:
+      "Pure deterministic (<15ms, zero external calls) compaction-loss & hallucination auditor modeled on TraceVault. Redacts secrets, extracts non-summarizable boundary facts (wallets, tx hashes, SHA-256/BLAKE3 digests, idempotency keys, HTTP status/byte boundaries, non-zero exit codes) from raw_events, and verifies whether a compacted summary preserved, truncated (e.g. 0x1234...abcd), mutated, or dropped them. Includes an Ed25519 signed execution receipt.",
+    tags: ["audit", "compaction", "verification", "memory", "guardrails", "agent-safety"],
+    exampleBody: {
+      raw_events: [
+        {
+          idempotency_key: "idem_pay_20261207_01",
+          payer: "0x97909C29c73F373DB97219b523137895E58bEBb9",
+          sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          http_status: 200,
+          url: "https://neonlive.appwrite.network/health",
+          exit_code: 0,
+        },
+      ],
+      summary:
+        "Settled idempotency_key idem_pay_20261207_01 for payer 0x97909C29c73F373DB97219b523137895E58bEBb9 with digest e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 (HTTP 200 https://neonlive.appwrite.network/health).",
+    },
+    bazaarExtensions: buildValidatedBazaarExtension("POST", {
+      bodyType: "json",
+      input: {
+        raw_events: [
+          {
+            idempotency_key: "idem_pay_20261207_01",
+            payer: "0x97909C29c73F373DB97219b523137895E58bEBb9",
+            sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          },
+        ],
+        summary:
+          "Settled idem_pay_20261207_01 for 0x9790...EBb9",
+      },
+      inputSchema: {
+        properties: {
+          raw_events: {
+            description: "JSONL string or array of raw tool/execution event objects or log lines (max 512 KB)",
+            oneOf: [{ type: "string" }, { type: "array" }, { type: "object" }],
+          },
+          summary: {
+            type: "string",
+            description: "Compacted handoff or summary text to audit against raw_events",
+          },
+          min_severity: {
+            type: "string",
+            enum: ["critical", "high", "info"],
+            description: "Minimum boundary-fact severity to audit (default 'high')",
+          },
+          strict: {
+            type: "boolean",
+            description: "Flag non-critical dropped facts as WARN_DROPPED_FACTS when true",
+          },
+        },
+        required: ["raw_events", "summary"],
+      },
+      output: {
+        example: {
+          ok: true,
+          audit_passed: false,
+          verdict: "FAIL_MUTATED_FACTS",
+          preservation_score: 33.33,
+          total_facts_checked: 3,
+          counts: {
+            preserved: 1,
+            mutated_or_truncated: 1,
+            dropped: 1,
+            critical_violations: 2,
+          },
+          findings: [
+            {
+              verdict: "mutated_or_truncated",
+              reason: "ellipsis_truncated",
+              observed_in_summary: "0x9790...EBb9",
+              fact_type: "wallet_or_tx",
+              fact_key: "payer",
+              fact_value: "0x97909C29c73F373DB97219b523137895E58bEBb9",
+              severity: "critical",
+            },
+          ],
+          pinned_prompt_block:
+            "<!-- PINNED BOUNDARY FACTS (DO NOT SUMMARIZE OR TRUNCATE) -->\n- [CRITICAL] wallet_or_tx.payer: `0x97909C29c73F373DB97219b523137895E58bEBb9`",
+          compute_ms: 1.4,
+        },
+        schema: {
+          type: "object",
+          properties: {
+            ok: { type: "boolean" },
+            audit_passed: { type: "boolean" },
+            verdict: {
+              type: "string",
+              enum: ["PASS", "WARN_DROPPED_FACTS", "FAIL_MUTATED_FACTS"],
+            },
+            preservation_score: { type: "number" },
+            events_scanned: { type: "integer" },
+            secrets_redacted_count: { type: "integer" },
+            total_facts_checked: { type: "integer" },
+            counts: { type: "object" },
+            findings: { type: "array" },
+            pinned_prompt_block: { type: "string" },
+            compute_ms: { type: "number" },
+            receipt: { type: "object" },
+          },
+          required: [
+            "ok",
+            "audit_passed",
+            "verdict",
+            "preservation_score",
+            "total_facts_checked",
+            "counts",
+            "findings",
+            "pinned_prompt_block",
+          ],
         },
       },
     }),
@@ -503,6 +726,13 @@ function buildCanonicalV1Requirement(
   resourceUrl: string,
   solanaFeePayer: string | null
 ): Record<string, unknown> {
+  const inputDescriptor: Record<string, unknown> = {
+    type: "http",
+    method: route.method,
+    discoverable: true,
+    ...(route.method === "POST" ? { bodyType: "json" } : {}),
+  };
+
   if (v1Network === "base") {
     return {
       scheme: "exact",
@@ -519,11 +749,7 @@ function buildCanonicalV1Requirement(
         version: "2",
       },
       outputSchema: {
-        input: {
-          type: "http",
-          method: "GET",
-          discoverable: true,
-        },
+        input: inputDescriptor,
       },
     };
   }
@@ -539,11 +765,7 @@ function buildCanonicalV1Requirement(
     asset: SOLANA_USDC_MINT,
     extra: solanaFeePayer ? { feePayer: solanaFeePayer } : {},
     outputSchema: {
-      input: {
-        type: "http",
-        method: "GET",
-        discoverable: true,
-      },
+      input: inputDescriptor,
     },
   };
 }
@@ -570,7 +792,7 @@ function decodePaymentHeader(rawHeader: string): Record<string, unknown> | null 
 
 export function createX402RouteHandler(
   route: PaidRouteSpec,
-  businessHandler: (c: Context) => Promise<unknown>,
+  businessHandler: (c: Context, rawBodyText: string) => Promise<Record<string, unknown>>,
   options: {
     facilitatorDriver?: FacilitatorDriver;
     paymentsLogPath?: string;
@@ -587,7 +809,7 @@ export function createX402RouteHandler(
     const v2Header = c.req.header("payment-signature");
     const v1Header = c.req.header("x-payment");
 
-    // 1. Unpaid request -> return canonical 402 challenge (supports both GET and HEAD probes)
+    // 1. Unpaid request -> return canonical 402 challenge (supports GET, HEAD, and POST probes)
     if (!v2Header && !v1Header) {
       const challenge = await buildPaymentRequiredResponseObj(route, publicBaseUrl);
       const b64 = Buffer.from(JSON.stringify(challenge), "utf8").toString("base64");
@@ -595,7 +817,7 @@ export function createX402RouteHandler(
       c.header("Cache-Control", "private, no-store");
       c.header(
         "Access-Control-Expose-Headers",
-        "PAYMENT-REQUIRED, PAYMENT-RESPONSE, X-PAYMENT-RESPONSE"
+        "PAYMENT-REQUIRED, PAYMENT-RESPONSE, X-PAYMENT-RESPONSE, X-NeonLive-Receipt-Sig"
       );
       if (c.req.method === "HEAD") {
         return c.body(null, 402);
@@ -656,7 +878,6 @@ export function createX402RouteHandler(
       if (match) {
         canonicalRequirements = match as unknown as Record<string, unknown>;
       }
-      // Preserve resource & bazaar extensions for facilitator cataloging if omitted by client
       if (!payloadToSend.resource) {
         payloadToSend.resource = challenge.resource;
       }
@@ -776,10 +997,21 @@ export function createX402RouteHandler(
       );
     }
 
-    // 4. Execute endpoint handler BEFORE settling so buyers are never charged on bad params, SSRF blocks, or upstream 502s
-    let resultPayload: unknown;
+    // 4. Read raw body once (for POST routes + request_sha256) and execute BEFORE settling
+    let rawBodyText = "";
+    if (c.req.method !== "GET" && c.req.method !== "HEAD") {
+      rawBodyText = await c.req.text();
+    }
+
+    let resultPayload: Record<string, unknown>;
     try {
-      resultPayload = await businessHandler(c);
+      if (route.method === "POST" && c.req.method !== "POST") {
+        throw new InputValidationError(
+          "method_not_allowed",
+          `Paid execution on ${route.path} requires HTTP POST with a JSON body`
+        );
+      }
+      resultPayload = await businessHandler(c, rawBodyText);
     } catch (err) {
       if (err instanceof InputValidationError) {
         await appendPaymentAuditLog(
@@ -923,20 +1155,32 @@ export function createX402RouteHandler(
       );
     }
 
-    const receiptObj = {
+    const reqUrlObj = new URL(c.req.url);
+    const pathWithQuery = `${reqUrlObj.pathname}${reqUrlObj.search}`;
+    const signed = attachSignedReceipt(resultPayload, {
+      endpoint: route.path,
+      method: c.req.method,
+      pathWithQuery,
+      rawBody: rawBodyText,
+      paymentNetwork: settleRes.network,
+      paymentTx: settleRes.transaction,
+    });
+
+    const paymentReceiptObj = {
       success: true,
       transaction: settleRes.transaction,
       network: settleRes.network,
       payer: settleRes.payer || verifyRes.payer,
     };
-    const receiptB64 = Buffer.from(JSON.stringify(receiptObj), "utf8").toString("base64");
+    const receiptB64 = Buffer.from(JSON.stringify(paymentReceiptObj), "utf8").toString("base64");
     c.header("PAYMENT-RESPONSE", receiptB64);
     if (protocolVersion === 1) {
       c.header("X-PAYMENT-RESPONSE", receiptB64);
     }
+    c.header("X-NeonLive-Receipt-Sig", signed.signatureHeader);
     c.header(
       "Access-Control-Expose-Headers",
-      "PAYMENT-REQUIRED, PAYMENT-RESPONSE, X-PAYMENT-RESPONSE"
+      "PAYMENT-REQUIRED, PAYMENT-RESPONSE, X-PAYMENT-RESPONSE, X-NeonLive-Receipt-Sig"
     );
     c.header("Cache-Control", "private, no-store");
 
@@ -957,6 +1201,6 @@ export function createX402RouteHandler(
       logPath
     );
 
-    return c.json(resultPayload, 200);
+    return c.json(signed.body, 200);
   };
 }

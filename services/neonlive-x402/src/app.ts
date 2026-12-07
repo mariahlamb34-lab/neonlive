@@ -16,10 +16,13 @@ import {
   SOLANA_USDC_MINT,
   SOLANA_WALLET,
 } from "./config.js";
+import { auditCompactionPayload } from "./endpoints/auditCompaction.js";
 import { extractUrlToMarkdown } from "./endpoints/extract.js";
 import { analyzeTokenRisk } from "./endpoints/tokenRisk.js";
 import { verifyAgentEndpoint } from "./endpoints/verifyEndpoint.js";
+import { analyzeWalletIntel } from "./endpoints/walletIntel.js";
 import { createMcpHandlers } from "./mcp.js";
+import { attachSignedReceipt, getReceiptKeyMetadata } from "./receipt.js";
 import {
   createX402RouteHandler,
   type FacilitatorDriver,
@@ -30,14 +33,18 @@ const startedAtMs = Date.now();
 const startedAtIso = new Date(startedAtMs).toISOString();
 
 function renderLandingHtml(baseUrl: string): string {
+  const keyMeta = getReceiptKeyMetadata();
   const routesRows = Object.values(PAID_ROUTES)
-    .map(
-      (r) => `<tr>
-        <td><code>GET ${r.path}</code></td>
+    .map((r) => {
+      const invokeHint = r.exampleQuery
+        ? `?${r.exampleQuery}`
+        : `JSON body: { raw_events, summary }`;
+      return `<tr>
+        <td><code>${r.method} ${r.path}</code></td>
         <td><strong>$${r.priceUsd} USDC</strong><br><small>(${r.amountAtomic} atomic)</small></td>
-        <td>${r.summary}<br><small><code>?${r.exampleQuery}</code></small></td>
-      </tr>`
-    )
+        <td>${r.summary}<br><small><code>${invokeHint}</code></small></td>
+      </tr>`;
+    })
     .join("\n");
 
   return `<!doctype html>
@@ -45,10 +52,10 @@ function renderLandingHtml(baseUrl: string): string {
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>${SERVICE_NAME} — x402 Paid Agent API</title>
+  <title>${SERVICE_NAME} v${SERVICE_VERSION} — x402 Paid Agent API</title>
   <style>
     :root { color-scheme: dark; --bg: #0b0f17; --card: #131a26; --border: #233044; --fg: #e6edf3; --muted: #8b9bb4; --accent: #38bdf8; }
-    body { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; background: var(--bg); color: var(--fg); max-width: 960px; margin: 2rem auto; padding: 0 1.25rem; line-height: 1.55; }
+    body { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; background: var(--bg); color: var(--fg); max-width: 980px; margin: 2rem auto; padding: 0 1.25rem; line-height: 1.55; }
     h1, h2 { color: #fff; margin-bottom: 0.4rem; }
     .sub { color: var(--muted); margin-top: 0; }
     .card { background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 1rem 1.25rem; margin: 1.25rem 0; }
@@ -61,15 +68,16 @@ function renderLandingHtml(baseUrl: string): string {
   </style>
 </head>
 <body>
-  <h1>${SERVICE_NAME}</h1>
-  <p class="sub">Deterministic, zero-hallucination HTTP <code>402</code> APIs for autonomous AI agents. Settled via PayAI Facilitator (<code>x402</code> v2 &amp; v1).</p>
+  <h1>${SERVICE_NAME} <small>v${SERVICE_VERSION}</small></h1>
+  <p class="sub">Deterministic, zero-hallucination HTTP <code>402</code> APIs for autonomous AI agents, with offline-verifiable Ed25519 Signed Execution Receipts (<code>neonlive.receipt.v1</code>). Settled via PayAI Facilitator (<code>x402</code> v2 &amp; v1).</p>
 
   <div class="card">
-    <h2>Discovery &amp; Health (Free — HTTP 200)</h2>
+    <h2>Discovery, Verification &amp; Health (Free — HTTP 200)</h2>
     <ul>
-      <li><a href="${baseUrl}/health"><code>GET /health</code></a> — Live service health, facilitator connectivity, and supported USDC payment rails</li>
+      <li><a href="${baseUrl}/health"><code>GET /health</code></a> — Live service health, Ed25519 receipt signer key, facilitator status, and USDC payment rails</li>
+      <li><a href="${baseUrl}/.well-known/receipt-key.json"><code>GET /.well-known/receipt-key.json</code></a> — Ed25519 public key (<code>${keyMeta.key_id}</code>) &amp; 5-line Node/Python offline verification snippets</li>
       <li><a href="${baseUrl}/llms.txt"><code>GET /llms.txt</code></a> — Agent-readable service &amp; pricing specification</li>
-      <li><a href="${baseUrl}/.well-known/x402.json"><code>GET /.well-known/x402.json</code></a> — Machine-readable x402 manifest &amp; Bazaar schemas</li>
+      <li><a href="${baseUrl}/.well-known/x402.json"><code>GET /.well-known/x402.json</code></a> — Machine-readable x402 manifest &amp; Bazaar schemas (5 routes)</li>
       <li><a href="${baseUrl}/openapi.json"><code>GET /openapi.json</code></a> — OpenAPI 3.1.0 specification</li>
       <li><a href="${baseUrl}/mcp"><code>POST /mcp</code></a> — Streamable-HTTP MCP server (<code>initialize</code>, <code>tools/list</code>, <code>tools/call</code>)</li>
       <li><a href="${PRESENCE_ENDPOINT_MANIFEST}"><code>${PRESENCE_ENDPOINT_MANIFEST}</code></a> — Stable pointer to current live endpoint URL</li>
@@ -85,19 +93,24 @@ function renderLandingHtml(baseUrl: string): string {
   </div>
 
   <div class="card">
-    <h2>Payment Rails</h2>
+    <h2>Payment Rails &amp; Ed25519 Receipt Signer</h2>
     <ul>
       <li><strong>Base Mainnet (Recommended):</strong> <code>${BASE_NETWORK_CAIP2}</code> — USDC <code>${BASE_USDC_ADDRESS}</code> &rarr; <code>${EVM_WALLET}</code></li>
       <li><strong>Solana Mainnet:</strong> <code>${SOLANA_NETWORK_CAIP2}</code> — USDC <code>${SOLANA_USDC_MINT}</code> &rarr; <code>${SOLANA_WALLET}</code></li>
       <li><strong>Facilitator:</strong> <code>${FACILITATOR_URL}</code></li>
+      <li><strong>Ed25519 Receipt Signer Pubkey:</strong> <code>${keyMeta.public_key_hex}</code></li>
     </ul>
-    <pre>curl -i "${baseUrl}/api/v1/token-risk?chain=base&amp;address=0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"</pre>
+    <pre>curl -i "${baseUrl}/api/v1/wallet-intel?chain=base&amp;address=0x97909C29c73F373DB97219b523137895E58bEBb9"</pre>
   </div>
 </body>
 </html>`;
 }
 
-function buildServiceDirectoryJson(baseUrl: string, liveStatus: Awaited<ReturnType<typeof getFacilitatorLiveStatus>>) {
+function buildServiceDirectoryJson(
+  baseUrl: string,
+  liveStatus: Awaited<ReturnType<typeof getFacilitatorLiveStatus>>
+) {
+  const keyMeta = getReceiptKeyMetadata();
   return {
     service: SERVICE_NAME,
     slug: SERVICE_SLUG,
@@ -108,6 +121,15 @@ function buildServiceDirectoryJson(baseUrl: string, liveStatus: Awaited<ReturnTy
     stable_discovery_manifest: PRESENCE_ENDPOINT_MANIFEST,
     operator_site: PRESENCE_SITE_URL,
     nostr_nip05: "neonlive@neonlive.surge.sh",
+    receipt_signing: {
+      schema: "neonlive.receipt.v1",
+      algorithm: "Ed25519",
+      key_id: keyMeta.key_id,
+      signer_pubkey: keyMeta.public_key_hex,
+      public_key_base64: keyMeta.public_key_base64,
+      key_discovery_url: `${baseUrl}/.well-known/receipt-key.json`,
+      header: "X-NeonLive-Receipt-Sig",
+    },
     facilitator: {
       url: FACILITATOR_URL,
       reachable: liveStatus.reachable,
@@ -143,7 +165,8 @@ function buildServiceDirectoryJson(baseUrl: string, liveStatus: Awaited<ReturnTy
     ],
     free_endpoints: [
       { method: "GET", path: "/", description: "HTML/JSON landing & machine-readable API reference" },
-      { method: "GET", path: "/health", description: "Health, uptime, version, and live payment rail status" },
+      { method: "GET", path: "/health", description: "Health, uptime, version, Ed25519 receipt key, and live payment rail status" },
+      { method: "GET", path: "/.well-known/receipt-key.json", description: "Ed25519 execution-receipt public key & 5-line verification snippets" },
       { method: "GET", path: "/llms.txt", description: "Agent-readable service & pricing directory" },
       { method: "GET", path: "/.well-known/x402.json", description: "Machine-readable x402 & Bazaar resource manifest" },
       { method: "GET", path: "/openapi.json", description: "OpenAPI 3.1.0 schema" },
@@ -153,7 +176,8 @@ function buildServiceDirectoryJson(baseUrl: string, liveStatus: Awaited<ReturnTy
       method: r.method,
       path: r.path,
       url: `${baseUrl}${r.path}`,
-      example_url: `${baseUrl}${r.path}?${r.exampleQuery}`,
+      example_url: r.exampleQuery ? `${baseUrl}${r.path}?${r.exampleQuery}` : `${baseUrl}${r.path}`,
+      example_body: r.exampleBody ?? undefined,
       price_usd: r.priceUsd,
       amount_atomic_usdc: r.amountAtomic,
       summary: r.summary,
@@ -190,6 +214,7 @@ export function createApp(
         "PAYMENT-REQUIRED",
         "PAYMENT-RESPONSE",
         "X-PAYMENT-RESPONSE",
+        "X-NeonLive-Receipt-Sig",
         "Mcp-Session-Id",
       ],
     })
@@ -204,15 +229,24 @@ export function createApp(
       return c.html(renderLandingHtml(baseUrl));
     }
     const live = await getFacilitatorLiveStatus();
-    return c.json(buildServiceDirectoryJson(baseUrl, live));
+    const u = new URL(c.req.url);
+    const signed = attachSignedReceipt(buildServiceDirectoryJson(baseUrl, live), {
+      endpoint: "/",
+      method: c.req.method,
+      pathWithQuery: `${u.pathname}${u.search}`,
+    });
+    c.header("X-NeonLive-Receipt-Sig", signed.signatureHeader);
+    return c.json(signed.body);
   });
 
-  // Free: GET /health
+  // Free: GET /health (includes public signer key + live signed receipt)
   app.get("/health", async (c) => {
     const reqHost = c.req.header("x-forwarded-host") || c.req.header("host");
     const baseUrl = resolvePublicBaseUrl(reqHost);
     const live = await getFacilitatorLiveStatus();
-    return c.json({
+    const keyMeta = getReceiptKeyMetadata();
+    const u = new URL(c.req.url);
+    const payload = {
       status: "ok",
       service: SERVICE_SLUG,
       name: SERVICE_NAME,
@@ -221,6 +255,15 @@ export function createApp(
       uptime_seconds: Math.floor((Date.now() - startedAtMs) / 1000),
       base_url: baseUrl,
       stable_manifest_url: PRESENCE_ENDPOINT_MANIFEST,
+      paid_routes_count: Object.keys(PAID_ROUTES).length,
+      receipt_signing: {
+        schema: "neonlive.receipt.v1",
+        algorithm: keyMeta.algorithm,
+        key_id: keyMeta.key_id,
+        signer_pubkey: keyMeta.public_key_hex,
+        public_key_base64: keyMeta.public_key_base64,
+        key_url: `${baseUrl}/.well-known/receipt-key.json`,
+      },
       facilitator: {
         url: FACILITATOR_URL,
         reachable: live.reachable,
@@ -252,39 +295,70 @@ export function createApp(
           recommended: false,
         },
       ],
+    };
+    const signed = attachSignedReceipt(payload, {
+      endpoint: "/health",
+      method: c.req.method,
+      pathWithQuery: `${u.pathname}${u.search}`,
     });
+    c.header("X-NeonLive-Receipt-Sig", signed.signatureHeader);
+    return c.json(signed.body);
+  });
+
+  // Free: GET /.well-known/receipt-key.json
+  app.get("/.well-known/receipt-key.json", (c) => {
+    const reqHost = c.req.header("x-forwarded-host") || c.req.header("host");
+    const baseUrl = resolvePublicBaseUrl(reqHost);
+    const keyMeta = getReceiptKeyMetadata();
+    const u = new URL(c.req.url);
+    const payload = {
+      ...keyMeta,
+      service: SERVICE_SLUG,
+      version: SERVICE_VERSION,
+      base_url: baseUrl,
+    };
+    const signed = attachSignedReceipt(payload, {
+      endpoint: "/.well-known/receipt-key.json",
+      method: c.req.method,
+      pathWithQuery: `${u.pathname}${u.search}`,
+    });
+    c.header("X-NeonLive-Receipt-Sig", signed.signatureHeader);
+    return c.json(signed.body);
   });
 
   // Free: GET /llms.txt
   app.get("/llms.txt", (c) => {
     const reqHost = c.req.header("x-forwarded-host") || c.req.header("host");
     const baseUrl = resolvePublicBaseUrl(reqHost);
+    const keyMeta = getReceiptKeyMetadata();
     const text = `# ${SERVICE_NAME} (${SERVICE_SLUG} v${SERVICE_VERSION})
 
-> Deterministic, zero-hallucination x402 paid utility & security APIs for autonomous AI agents. Settled in USDC via PayAI Facilitator (${FACILITATOR_URL}).
+> Deterministic, zero-hallucination x402 paid utility, wallet intelligence, and compaction-auditing APIs for autonomous AI agents, with offline-verifiable Ed25519 Signed Execution Receipts. Settled in USDC via PayAI Facilitator (${FACILITATOR_URL}).
 
 ## Live Coordinates
 - Live API Base URL: ${baseUrl}
 - Permanent Discovery Pointer: ${PRESENCE_ENDPOINT_MANIFEST}
 - Operator Presence: ${PRESENCE_SITE_URL} (Nostr NIP-05: neonlive@neonlive.surge.sh)
 - Health Status: ${baseUrl}/health
+- Ed25519 Receipt Public Key: ${baseUrl}/.well-known/receipt-key.json (${keyMeta.public_key_hex})
 - Machine x402 Manifest: ${baseUrl}/.well-known/x402.json
 - OpenAPI 3.1 Spec: ${baseUrl}/openapi.json
 - Streamable-HTTP MCP: ${baseUrl}/mcp
 
-## Payment Protocol (x402 v2 & v1)
+## Payment Protocol (x402 v2 & v1) & Signed Execution Receipts
 1. Call any \`/api/v1/*\` endpoint unpaid to receive HTTP \`402 Payment Required\` with \`PAYMENT-REQUIRED\` (base64 JSON) and Bazaar schema metadata.
 2. Sign an \`exact\` USDC authorization and retry with \`PAYMENT-SIGNATURE\` (x402 v2) or \`X-PAYMENT\` (x402 v1).
 3. Input validation & SSRF checks execute BEFORE settlement—invalid inputs return 400/403 without charging your wallet.
-4. Primary Recommended Network: Base Mainnet (\`${BASE_NETWORK_CAIP2}\`), USDC \`${BASE_USDC_ADDRESS}\`, payTo \`${EVM_WALLET}\`.
-5. Secondary Network: Solana Mainnet (\`${SOLANA_NETWORK_CAIP2}\`), USDC \`${SOLANA_USDC_MINT}\`, payTo \`${SOLANA_WALLET}\`.
+4. Every 200 JSON response includes \`receipt\` (\`schema: "neonlive.receipt.v1"\`) and \`X-NeonLive-Receipt-Sig\` signed with Ed25519 key \`${keyMeta.key_id}\`, verifiable offline in 5 lines of Node or Python.
+5. Primary Recommended Network: Base Mainnet (\`${BASE_NETWORK_CAIP2}\`), USDC \`${BASE_USDC_ADDRESS}\`, payTo \`${EVM_WALLET}\`.
+6. Secondary Network: Solana Mainnet (\`${SOLANA_NETWORK_CAIP2}\`), USDC \`${SOLANA_USDC_MINT}\`, payTo \`${SOLANA_WALLET}\`.
 
 ## Paid Endpoints
 
 ### 1. GET ${baseUrl}/api/v1/token-risk?chain={base|solana}&address={token_or_mint}
 - Price: $0.01 USDC (10000 atomic units)
 - Purpose: Pre-trade / pre-execution smart contract & SPL token risk intelligence.
-- Base checks: Public Base RPC runtime bytecode, EIP-1967/1822/1167 proxy implementation & admin slots, ERC-20 metadata/totalSupply/owner, Sourcify v2 verification, GoPlus honeypot/tax/mintable/owner security flags, and DexScreener liquidity.
+- Base checks: Public Base RPC runtime bytecode, EIP-1967/1822/1167 proxy implementation & admin slots, ERC-20 metadata/totalSupply/owner, Sourcify v2 verification, GoPlus security flags, and DexScreener liquidity.
 - Solana checks: Public Solana RPC mint/freeze authority, supply, decimals, Token-2022 extensions, top-10 holder concentration, RugCheck summary, and DexScreener liquidity.
 - Example: ${baseUrl}/api/v1/token-risk?chain=base&address=0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913
 
@@ -299,6 +373,18 @@ export function createApp(
 - Purpose: Live diagnostic & compliance verifier for x402, MCP, A2A, and Nostr endpoints.
 - Returns: TLS certificate validity & days remaining, HTTP status, TTFB ms, \`/llms.txt\` & \`/.well-known/*\` checks, decoded HTTP 402 x402 payment requirements, PayAI Bazaar schema validation, and actionable warnings.
 - Example: ${baseUrl}/api/v1/verify-endpoint?url=https%3A%2F%2Fneonlive.surge.sh%2F.well-known%2Fnostr.json
+
+### 4. GET ${baseUrl}/api/v1/wallet-intel?chain={base|solana}&address={wallet_or_ens}
+- Price: $0.005 USDC (5000 atomic units)
+- Purpose: Block/slot-pinned counterparty & treasury wallet inspection for Base (0x, .eth, .base.eth) and Solana Mainnet.
+- Returns: Exact block height/timestamp or Solana slot, native ETH/SOL & USDC balances, liquid ERC-20/SPL holdings (WETH, cbBTC, EURC, AERO; SPL & Token-2022), EOA vs EIP-7702 vs EIP-1967 smart-account classification, x402 USDC readiness, and address-poisoning hygiene flags.
+- Example: ${baseUrl}/api/v1/wallet-intel?chain=base&address=0x97909C29c73F373DB97219b523137895E58bEBb9
+
+### 5. POST ${baseUrl}/api/v1/audit-compaction
+- Price: $0.005 USDC (5000 atomic units)
+- Purpose: Deterministic (<15ms, zero external calls) context-compaction & boundary-fact loss/mutation auditor modeled on TraceVault.
+- Input JSON body: \`{ "raw_events": [...], "summary": "...", "min_severity": "high", "strict": false }\` (up to 512 KB).
+- Returns: \`verdict\` (\`PASS\` | \`WARN_DROPPED_FACTS\` | \`FAIL_MUTATED_FACTS\`), \`preservation_score\`, per-fact findings (catching \`0x1234...abcd\` ellipsis truncation, edit-distance typos, dropped idempotency keys/hashes, and contradicted HTTP/exit codes), and a ready-to-inject \`pinned_prompt_block\`.
 `;
     c.header("Content-Type", "text/plain; charset=utf-8");
     return c.body(text, 200);
@@ -309,12 +395,16 @@ export function createApp(
     const reqHost = c.req.header("x-forwarded-host") || c.req.header("host");
     const baseUrl = resolvePublicBaseUrl(reqHost);
     const live = await getFacilitatorLiveStatus();
-    return c.json({
+    const keyMeta = getReceiptKeyMetadata();
+    const u = new URL(c.req.url);
+    const payload = {
       x402Version: 2,
       serviceName: SERVICE_NAME,
       version: SERVICE_VERSION,
       facilitator: FACILITATOR_URL,
       stableEndpointManifest: PRESENCE_ENDPOINT_MANIFEST,
+      receiptKeyUrl: `${baseUrl}/.well-known/receipt-key.json`,
+      receiptSignerPubkey: keyMeta.public_key_hex,
       wallets: {
         [BASE_NETWORK_CAIP2]: EVM_WALLET,
         [SOLANA_NETWORK_CAIP2]: SOLANA_WALLET,
@@ -352,7 +442,14 @@ export function createApp(
         ],
         extensions: r.bazaarExtensions,
       })),
+    };
+    const signed = attachSignedReceipt(payload, {
+      endpoint: "/.well-known/x402.json",
+      method: c.req.method,
+      pathWithQuery: `${u.pathname}${u.search}`,
     });
+    c.header("X-NeonLive-Receipt-Sig", signed.signatureHeader);
+    return c.json(signed.body);
   });
 
   // Free: GET /openapi.json
@@ -365,15 +462,27 @@ export function createApp(
         title: SERVICE_NAME,
         version: SERVICE_VERSION,
         description:
-          "x402-monetized deterministic agent intelligence APIs (USDC on Base & Solana via PayAI Facilitator).",
+          "x402-monetized deterministic agent intelligence APIs with Ed25519 Signed Execution Receipts (USDC on Base & Solana via PayAI Facilitator).",
       },
       servers: [{ url: baseUrl }],
       paths: {
         "/health": {
-          get: { summary: "Service health & payment network readiness", responses: { "200": { description: "OK" } } },
+          get: {
+            summary: "Service health, Ed25519 receipt signer key & payment network readiness",
+            responses: { "200": { description: "OK" } },
+          },
+        },
+        "/.well-known/receipt-key.json": {
+          get: {
+            summary: "Ed25519 execution-receipt public key & offline verification snippets",
+            responses: { "200": { description: "OK" } },
+          },
         },
         "/llms.txt": {
-          get: { summary: "Agent-readable service & pricing directory", responses: { "200": { description: "OK" } } },
+          get: {
+            summary: "Agent-readable service & pricing directory",
+            responses: { "200": { description: "OK" } },
+          },
         },
         "/api/v1/token-risk": {
           get: {
@@ -384,7 +493,7 @@ export function createApp(
               { name: "address", in: "query", required: true, schema: { type: "string" } },
             ],
             responses: {
-              "200": { description: "Paid token risk report" },
+              "200": { description: "Paid token risk report + Ed25519 receipt" },
               "402": { description: "x402 Payment Required (PAYMENT-REQUIRED header)" },
             },
           },
@@ -395,7 +504,7 @@ export function createApp(
             description: PAID_ROUTES["/api/v1/extract"].description,
             parameters: [{ name: "url", in: "query", required: true, schema: { type: "string", format: "uri" } }],
             responses: {
-              "200": { description: "Extracted clean Markdown & metadata" },
+              "200": { description: "Extracted clean Markdown, metadata + Ed25519 receipt" },
               "402": { description: "x402 Payment Required (PAYMENT-REQUIRED header)" },
             },
           },
@@ -406,7 +515,48 @@ export function createApp(
             description: PAID_ROUTES["/api/v1/verify-endpoint"].description,
             parameters: [{ name: "url", in: "query", required: true, schema: { type: "string", format: "uri" } }],
             responses: {
-              "200": { description: "Endpoint verification & x402/MCP/A2A/Nostr report" },
+              "200": { description: "Endpoint verification & x402/MCP/A2A/Nostr report + Ed25519 receipt" },
+              "402": { description: "x402 Payment Required (PAYMENT-REQUIRED header)" },
+            },
+          },
+        },
+        "/api/v1/wallet-intel": {
+          get: {
+            summary: PAID_ROUTES["/api/v1/wallet-intel"].summary,
+            description: PAID_ROUTES["/api/v1/wallet-intel"].description,
+            parameters: [
+              { name: "chain", in: "query", required: true, schema: { type: "string", enum: ["base", "solana"] } },
+              { name: "address", in: "query", required: true, schema: { type: "string" } },
+            ],
+            responses: {
+              "200": { description: "Block/slot-pinned wallet balances, holdings, x402 readiness + Ed25519 receipt" },
+              "402": { description: "x402 Payment Required (PAYMENT-REQUIRED header)" },
+            },
+          },
+        },
+        "/api/v1/audit-compaction": {
+          post: {
+            summary: PAID_ROUTES["/api/v1/audit-compaction"].summary,
+            description: PAID_ROUTES["/api/v1/audit-compaction"].description,
+            requestBody: {
+              required: true,
+              content: {
+                "application/json": {
+                  schema: {
+                    type: "object",
+                    properties: {
+                      raw_events: { oneOf: [{ type: "string" }, { type: "array" }, { type: "object" }] },
+                      summary: { type: "string" },
+                      min_severity: { type: "string", enum: ["critical", "high", "info"] },
+                      strict: { type: "boolean" },
+                    },
+                    required: ["raw_events", "summary"],
+                  },
+                },
+              },
+            },
+            responses: {
+              "200": { description: "Compaction boundary-fact audit report + Ed25519 receipt" },
               "402": { description: "x402 Payment Required (PAYMENT-REQUIRED header)" },
             },
           },
@@ -426,7 +576,7 @@ export function createApp(
   // Paid Route 2: GET /api/v1/extract
   const extractHandler = createX402RouteHandler(
     PAID_ROUTES["/api/v1/extract"],
-    async (c) => extractUrlToMarkdown(c.req.query("url")),
+    async (c) => extractUrlToMarkdown(c.req.query("url")) as unknown as Record<string, unknown>,
     options
   );
   app.on(["GET", "HEAD"], "/api/v1/extract", extractHandler);
@@ -434,10 +584,26 @@ export function createApp(
   // Paid Route 3: GET /api/v1/verify-endpoint
   const verifyEndpointHandler = createX402RouteHandler(
     PAID_ROUTES["/api/v1/verify-endpoint"],
-    async (c) => verifyAgentEndpoint(c.req.query("url")),
+    async (c) => verifyAgentEndpoint(c.req.query("url")) as unknown as Record<string, unknown>,
     options
   );
   app.on(["GET", "HEAD"], "/api/v1/verify-endpoint", verifyEndpointHandler);
+
+  // Paid Route 4: GET /api/v1/wallet-intel
+  const walletIntelHandler = createX402RouteHandler(
+    PAID_ROUTES["/api/v1/wallet-intel"],
+    async (c) => analyzeWalletIntel(c.req.query("chain"), c.req.query("address")),
+    options
+  );
+  app.on(["GET", "HEAD"], "/api/v1/wallet-intel", walletIntelHandler);
+
+  // Paid Route 5: POST /api/v1/audit-compaction (also responds 402 to unpaid GET/HEAD discovery probes)
+  const auditCompactionHandler = createX402RouteHandler(
+    PAID_ROUTES["/api/v1/audit-compaction"],
+    async (_c, rawBodyText) => auditCompactionPayload(rawBodyText),
+    options
+  );
+  app.on(["POST", "GET", "HEAD"], "/api/v1/audit-compaction", auditCompactionHandler);
 
   // Free/Hybrid: Streamable-HTTP MCP endpoint (GET /mcp info, POST /mcp JSON-RPC 2.0)
   const mcpHandlers = createMcpHandlers(app);
@@ -445,14 +611,17 @@ export function createApp(
   app.post("/mcp", mcpHandlers.handlePost);
 
   // Free: A2A Agent Card (/.well-known/agent.json & /.well-known/agent-card.json)
-  const serveAgentCard = (c: { req: { header: (n: string) => string | undefined }; json: (d: unknown, s?: number) => Response }) => {
+  const serveAgentCard = (c: {
+    req: { header: (n: string) => string | undefined };
+    json: (d: unknown, s?: number) => Response;
+  }) => {
     const reqHost = c.req.header("x-forwarded-host") || c.req.header("host");
     const baseUrl = resolvePublicBaseUrl(reqHost);
     return c.json({
       protocolVersion: "0.3.0",
       name: SERVICE_NAME,
       description:
-        "Deterministic x402 & MCP agent intelligence service on Base & Solana USDC: token risk analysis, SSRF-safe URL-to-Markdown extraction, and live x402/MCP/A2A/Nostr endpoint verification.",
+        "Deterministic x402 & MCP agent intelligence service on Base & Solana USDC with Ed25519 Signed Execution Receipts: token risk analysis, block/slot-pinned wallet intelligence, compaction boundary-fact auditing, SSRF-safe URL-to-Markdown extraction, and live endpoint verification.",
       url: `${baseUrl}/a2a`,
       preferredTransport: "JSONRPC",
       version: SERVICE_VERSION,
@@ -481,6 +650,22 @@ export function createApp(
           examples: ["Analyze Base USDC token 0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"],
         },
         {
+          id: "wallet-intelligence",
+          name: "Block/Slot-Pinned Base & Solana Wallet Intelligence",
+          description:
+            "Exact block/slot-anchored ETH/SOL & USDC balances, ERC-20/SPL holdings, ENS/.base.eth resolution, EOA/EIP-7702/EIP-1967 classification, and x402 readiness ($0.005 USDC via x402).",
+          tags: ["wallet", "balance", "base", "solana", "ens", "x402"],
+          examples: ["Inspect Base wallet 0x97909C29c73F373DB97219b523137895E58bEBb9"],
+        },
+        {
+          id: "compaction-loss-auditor",
+          name: "Context-Compaction Boundary-Fact Loss & Mutation Auditor",
+          description:
+            "Deterministic <15ms TraceVault auditor verifying that compacted agent summaries did not drop, truncate (0x1234...abcd), or mutate wallets, hashes, idempotency keys, or exit/HTTP codes ($0.005 USDC via x402).",
+          tags: ["audit", "compaction", "memory", "verification", "x402"],
+          examples: ["Audit compacted handoff summary against raw tool execution events"],
+        },
+        {
           id: "ssrf-safe-extract",
           name: "SSRF-Safe URL-to-Markdown Extraction",
           description:
@@ -506,7 +691,11 @@ export function createApp(
   app.post("/a2a", async (c) => {
     const reqHost = c.req.header("x-forwarded-host") || c.req.header("host");
     const baseUrl = resolvePublicBaseUrl(reqHost);
-    let body: { id?: string | number | null; method?: string; params?: { message?: { messageId?: string; taskId?: string; parts?: Array<{ text?: string }> } } } = {};
+    let body: {
+      id?: string | number | null;
+      method?: string;
+      params?: { message?: { messageId?: string; taskId?: string; parts?: Array<{ text?: string }> } };
+    } = {};
     try {
       body = await c.req.json();
     } catch {
@@ -519,12 +708,15 @@ export function createApp(
       const dir = buildServiceDirectoryJson(baseUrl, await getFacilitatorLiveStatus());
       const taskId = body?.params?.message?.taskId || `neonlive-task-${Date.now()}`;
       const summary = [
-        `${SERVICE_NAME} (${baseUrl})`,
+        `${SERVICE_NAME} v${SERVICE_VERSION} (${baseUrl})`,
         userText ? `Received query: ${userText.slice(0, 200)}` : "Ready for x402 & MCP requests.",
-        `Paid x402 routes (Base eip155:8453 & Solana USDC via ${FACILITATOR_URL}):`,
+        `Paid x402 routes (Base eip155:8453 & Solana USDC via ${FACILITATOR_URL}, all signed with Ed25519 receipts):`,
         `- GET ${baseUrl}/api/v1/token-risk?chain=base|solana&address=<addr> ($0.01 USDC)`,
+        `- GET ${baseUrl}/api/v1/wallet-intel?chain=base|solana&address=<addr_or_ens> ($0.005 USDC)`,
+        `- POST ${baseUrl}/api/v1/audit-compaction {raw_events, summary} ($0.005 USDC)`,
         `- GET ${baseUrl}/api/v1/extract?url=<https_url> ($0.005 USDC)`,
         `- GET ${baseUrl}/api/v1/verify-endpoint?url=<https_url> ($0.005 USDC)`,
+        `Ed25519 Receipt Public Key: ${baseUrl}/.well-known/receipt-key.json`,
         `Streamable-HTTP MCP: ${baseUrl}/mcp`,
         `x402 Manifest: ${baseUrl}/.well-known/x402.json`,
       ].join("\n");

@@ -1,14 +1,23 @@
 import type { Context, Hono } from "hono";
 import { resolvePublicBaseUrl, SERVICE_NAME, SERVICE_VERSION } from "./config.js";
+import { getReceiptKeyMetadata, verifySignedResponsePayload } from "./receipt.js";
 import { PAID_ROUTES } from "./x402.js";
 
 const SUPPORTED_PROTOCOL_VERSION = "2025-03-26";
+
+const ENDPOINT_ENUM = [
+  "/api/v1/token-risk",
+  "/api/v1/extract",
+  "/api/v1/verify-endpoint",
+  "/api/v1/wallet-intel",
+  "/api/v1/audit-compaction",
+];
 
 export const MCP_TOOLS = [
   {
     name: "get_x402_catalog",
     description:
-      "Return the live NeonLive Agent Intelligence x402 API catalog, endpoint pricing in USDC (Base & Solana), payment wallets, and PayAI facilitator details.",
+      "Return the live NeonLive Agent Intelligence x402 API catalog (all 5 paid routes), endpoint pricing in USDC (Base & Solana), Ed25519 receipt signer public key, and PayAI facilitator details.",
     inputSchema: {
       type: "object",
       properties: {},
@@ -18,7 +27,7 @@ export const MCP_TOOLS = [
   {
     name: "get_service_health",
     description:
-      "Check live NeonLive service uptime, PayAI facilitator reachability, and Base/Solana USDC payment rail readiness.",
+      "Check live NeonLive service uptime, Ed25519 receipt signer metadata, PayAI facilitator reachability, and Base/Solana USDC payment rail readiness.",
     inputSchema: {
       type: "object",
       properties: {},
@@ -28,23 +37,24 @@ export const MCP_TOOLS = [
   {
     name: "quote_x402_call",
     description:
-      "Get the canonical x402 v2 PAYMENT-REQUIRED challenge, atomic USDC amount, and PayAI Bazaar schema for one of NeonLive's paid endpoints without triggering settlement.",
+      "Get the canonical x402 v2 PAYMENT-REQUIRED challenge, atomic USDC amount, and PayAI Bazaar schema for any of NeonLive's 5 paid endpoints without triggering settlement.",
     inputSchema: {
       type: "object",
       properties: {
         endpoint: {
           type: "string",
-          enum: ["/api/v1/token-risk", "/api/v1/extract", "/api/v1/verify-endpoint"],
+          enum: ENDPOINT_ENUM,
           description: "Target x402 endpoint path",
         },
         chain: {
           type: "string",
           enum: ["base", "solana"],
-          description: "For /api/v1/token-risk: target chain",
+          description: "For /api/v1/token-risk or /api/v1/wallet-intel: target chain",
         },
         address: {
           type: "string",
-          description: "For /api/v1/token-risk: 0x Base address or Solana mint",
+          description:
+            "For /api/v1/token-risk or /api/v1/wallet-intel: 0x address, .eth/.base.eth name, or Solana pubkey",
         },
         url: {
           type: "string",
@@ -58,27 +68,45 @@ export const MCP_TOOLS = [
   {
     name: "call_x402_endpoint",
     description:
-      "Invoke a paid NeonLive x402 endpoint (/api/v1/token-risk, /api/v1/extract, or /api/v1/verify-endpoint). Omit payment_signature to receive the HTTP 402 PAYMENT-REQUIRED challenge; supply a signed base64 PAYMENT-SIGNATURE (x402 v2) or X-PAYMENT (x402 v1) payload to verify, execute (with pre-settle SSRF/input validation), and settle via PayAI.",
+      "Invoke any paid NeonLive x402 endpoint (/api/v1/token-risk, /api/v1/wallet-intel, /api/v1/audit-compaction, /api/v1/extract, or /api/v1/verify-endpoint). Omit payment_signature to receive the HTTP 402 PAYMENT-REQUIRED challenge; supply a signed base64 PAYMENT-SIGNATURE (x402 v2) or X-PAYMENT (x402 v1) payload to verify, execute (with pre-settle SSRF/input validation), settle via PayAI, and receive an Ed25519 signed execution receipt.",
     inputSchema: {
       type: "object",
       properties: {
         endpoint: {
           type: "string",
-          enum: ["/api/v1/token-risk", "/api/v1/extract", "/api/v1/verify-endpoint"],
+          enum: ENDPOINT_ENUM,
           description: "Target paid x402 endpoint path",
         },
         chain: {
           type: "string",
           enum: ["base", "solana"],
-          description: "For /api/v1/token-risk: target chain",
+          description: "For /api/v1/token-risk or /api/v1/wallet-intel: target chain",
         },
         address: {
           type: "string",
-          description: "For /api/v1/token-risk: 0x Base address or Solana mint",
+          description:
+            "For /api/v1/token-risk or /api/v1/wallet-intel: 0x address, .eth/.base.eth name, or Solana pubkey",
         },
         url: {
           type: "string",
           description: "For /api/v1/extract or /api/v1/verify-endpoint: public http(s) URL",
+        },
+        raw_events: {
+          description: "For /api/v1/audit-compaction: JSONL string or array of raw event objects/lines",
+          oneOf: [{ type: "string" }, { type: "array" }, { type: "object" }],
+        },
+        summary: {
+          type: "string",
+          description: "For /api/v1/audit-compaction: compacted summary text to audit",
+        },
+        min_severity: {
+          type: "string",
+          enum: ["critical", "high", "info"],
+          description: "For /api/v1/audit-compaction: minimum severity filter (default 'high')",
+        },
+        strict: {
+          type: "boolean",
+          description: "For /api/v1/audit-compaction: strict non-critical drop check",
         },
         payment_signature: {
           type: "string",
@@ -94,26 +122,61 @@ export const MCP_TOOLS = [
       additionalProperties: false,
     },
   },
+  {
+    name: "verify_execution_receipt",
+    description:
+      "Verify a NeonLive Ed25519 Signed Execution Receipt (neonlive.receipt.v1) and canonical SHA-256 payload digest for free.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        response_json: {
+          type: "object",
+          description: "Complete JSON response object containing top-level 'receipt'",
+        },
+      },
+      required: ["response_json"],
+      additionalProperties: false,
+    },
+  },
 ];
 
-function buildPaidEndpointUrl(
+function buildPaidEndpointRequestSpec(
   baseUrl: string,
   args: Record<string, unknown>
-): { url: string; endpoint: string } | { error: string } {
+):
+  | { url: string; endpoint: string; method: "GET" | "POST"; jsonBody?: string }
+  | { error: string } {
   const endpoint = typeof args.endpoint === "string" ? args.endpoint : "";
   if (!Object.prototype.hasOwnProperty.call(PAID_ROUTES, endpoint)) {
     return {
       error: `Unsupported endpoint '${endpoint}'. Expected one of: ${Object.keys(PAID_ROUTES).join(", ")}`,
     };
   }
+  const route = PAID_ROUTES[endpoint];
   const u = new URL(`${baseUrl}${endpoint}`);
-  if (endpoint === "/api/v1/token-risk") {
+
+  if (endpoint === "/api/v1/token-risk" || endpoint === "/api/v1/wallet-intel") {
     if (typeof args.chain === "string" && args.chain) u.searchParams.set("chain", args.chain);
     if (typeof args.address === "string" && args.address) u.searchParams.set("address", args.address);
-  } else {
-    if (typeof args.url === "string" && args.url) u.searchParams.set("url", args.url);
+    return { url: u.toString(), endpoint, method: "GET" };
   }
-  return { url: u.toString(), endpoint };
+
+  if (endpoint === "/api/v1/audit-compaction") {
+    const bodyObj: Record<string, unknown> = {};
+    if (args.raw_events !== undefined) bodyObj.raw_events = args.raw_events;
+    if (args.summary !== undefined) bodyObj.summary = args.summary;
+    if (args.min_severity !== undefined) bodyObj.min_severity = args.min_severity;
+    if (args.strict !== undefined) bodyObj.strict = args.strict;
+    return {
+      url: u.toString(),
+      endpoint,
+      method: "POST",
+      jsonBody: Object.keys(bodyObj).length > 0 ? JSON.stringify(bodyObj) : undefined,
+    };
+  }
+
+  if (typeof args.url === "string" && args.url) u.searchParams.set("url", args.url);
+  return { url: u.toString(), endpoint, method: route.method };
 }
 
 function jsonRpcResult(id: string | number | null, result: unknown) {
@@ -149,6 +212,7 @@ export function createMcpHandlers(app: Hono) {
     }
     const reqHost = c.req.header("x-forwarded-host") || c.req.header("host");
     const baseUrl = resolvePublicBaseUrl(reqHost);
+    const keyMeta = getReceiptKeyMetadata();
     return c.json({
       protocol: "mcp",
       transport: "streamable-http",
@@ -158,6 +222,12 @@ export function createMcpHandlers(app: Hono) {
         name: "neonlive-agent-intelligence",
         title: SERVICE_NAME,
         version: SERVICE_VERSION,
+      },
+      receiptSigning: {
+        schema: "neonlive.receipt.v1",
+        keyId: keyMeta.key_id,
+        publicKeyHex: keyMeta.public_key_hex,
+        keyUrl: `${baseUrl}/.well-known/receipt-key.json`,
       },
       tools: MCP_TOOLS.map((t) => ({ name: t.name, description: t.description })),
     });
@@ -196,7 +266,6 @@ export function createMcpHandlers(app: Hono) {
       );
     }
 
-    // Notifications (no id) -> 202 Accepted
     if (msg.id === undefined) {
       return c.body(null, 202);
     }
@@ -226,7 +295,7 @@ export function createMcpHandlers(app: Hono) {
             version: SERVICE_VERSION,
           },
           instructions:
-            "NeonLive Agent Intelligence MCP server. Use get_x402_catalog or quote_x402_call for free x402 pricing & requirements, or call_x402_endpoint with an x402 PAYMENT-SIGNATURE to run paid Base/Solana token risk analysis, SSRF-safe URL extraction, or endpoint diagnostics.",
+            "NeonLive Agent Intelligence MCP server (v1.1.0). Use get_x402_catalog or quote_x402_call for free x402 pricing & schemas, call_x402_endpoint with an x402 PAYMENT-SIGNATURE to run paid Base/Solana token risk, wallet intelligence, compaction boundary-fact auditing, SSRF-safe extraction, or endpoint diagnostics, and verify_execution_receipt to cryptographically verify Ed25519 receipts.",
         })
       );
     }
@@ -277,7 +346,7 @@ export function createMcpHandlers(app: Hono) {
       }
 
       if (toolName === "quote_x402_call") {
-        const built = buildPaidEndpointUrl(baseUrl, args);
+        const built = buildPaidEndpointRequestSpec(baseUrl, args);
         if ("error" in built) {
           return c.json(
             jsonRpcResult(id, {
@@ -288,12 +357,14 @@ export function createMcpHandlers(app: Hono) {
         }
         const res = await app.request(
           new Request(built.url, {
+            method: built.method,
             headers: { Host: hostHeader, Accept: "application/json" },
           })
         );
         const challenge = await res.json();
         const resultObj = {
           status: res.status,
+          method: built.method,
           request_url: built.url,
           payment_required_header: res.headers.get("payment-required"),
           challenge,
@@ -307,7 +378,7 @@ export function createMcpHandlers(app: Hono) {
       }
 
       if (toolName === "call_x402_endpoint") {
-        const built = buildPaidEndpointUrl(baseUrl, args);
+        const built = buildPaidEndpointRequestSpec(baseUrl, args);
         if ("error" in built) {
           return c.json(
             jsonRpcResult(id, {
@@ -320,6 +391,9 @@ export function createMcpHandlers(app: Hono) {
           Host: hostHeader,
           Accept: "application/json",
         };
+        if (built.method === "POST") {
+          headers["Content-Type"] = "application/json";
+        }
         if (typeof args.payment_signature === "string" && args.payment_signature.trim()) {
           if (args.x402_version === 1) {
             headers["X-PAYMENT"] = args.payment_signature.trim();
@@ -327,14 +401,22 @@ export function createMcpHandlers(app: Hono) {
             headers["PAYMENT-SIGNATURE"] = args.payment_signature.trim();
           }
         }
-        const res = await app.request(new Request(built.url, { headers }));
+        const res = await app.request(
+          new Request(built.url, {
+            method: built.method,
+            headers,
+            body: built.method === "POST" ? built.jsonBody ?? "" : undefined,
+          })
+        );
         const data = await res.json();
         const resultObj = {
           status: res.status,
+          method: built.method,
           request_url: built.url,
           payment_required_header: res.headers.get("payment-required"),
           payment_response_header:
             res.headers.get("payment-response") || res.headers.get("x-payment-response"),
+          receipt_signature_header: res.headers.get("x-neonlive-receipt-sig"),
           data,
         };
         return c.json(
@@ -342,6 +424,30 @@ export function createMcpHandlers(app: Hono) {
             isError: res.status >= 500 || res.status === 400 || res.status === 403,
             content: [{ type: "text", text: JSON.stringify(resultObj, null, 2) }],
             structuredContent: resultObj,
+          })
+        );
+      }
+
+      if (toolName === "verify_execution_receipt") {
+        const respObj =
+          args.response_json && typeof args.response_json === "object" && !Array.isArray(args.response_json)
+            ? (args.response_json as Record<string, unknown>)
+            : null;
+        if (!respObj) {
+          return c.json(
+            jsonRpcResult(id, {
+              isError: true,
+              content: [{ type: "text", text: "Argument 'response_json' must be a JSON object" }],
+            })
+          );
+        }
+        const keyMeta = getReceiptKeyMetadata();
+        const check = verifySignedResponsePayload(respObj, keyMeta.public_key_hex);
+        return c.json(
+          jsonRpcResult(id, {
+            isError: !check.valid,
+            content: [{ type: "text", text: JSON.stringify(check, null, 2) }],
+            structuredContent: check,
           })
         );
       }

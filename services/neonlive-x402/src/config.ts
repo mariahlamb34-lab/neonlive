@@ -7,7 +7,7 @@ export const SERVICE_ROOT = path.resolve(__dirname, "..");
 
 export const SERVICE_NAME = "NeonLive Agent Intelligence API";
 export const SERVICE_SLUG = "neonlive-x402";
-export const SERVICE_VERSION = "1.0.0";
+export const SERVICE_VERSION = "1.1.0";
 
 export const BIND_HOST = process.env.HOST || "127.0.0.1";
 export const BIND_PORT = Number.parseInt(process.env.PORT || "8402", 10);

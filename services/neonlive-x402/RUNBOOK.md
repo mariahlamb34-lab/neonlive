@@ -1,11 +1,18 @@
-# NeonLive x402 Paid Agent Intelligence API — Operational Runbook
+# NeonLive x402 Paid Agent Intelligence API (`v1.1.0`) — Operational Runbook
 
 ## 1. Overview & Live Discovery Coordinates
 
 - **Service Directory:** `/home/octopus/workspace/services/neonlive-x402`
+- **Primary Production Origin:** `https://neonlive.appwrite.network` (Appwrite Cloud `tier-0` Function `neonlive-x402`, Project `6b15ed4a000984fb9acf`, Region `sgp`, Entrypoint `dist/appwrite.js`)
 - **Local Bind:** `http://127.0.0.1:8402` (`neonlive-x402.service`)
-- **Public HTTPS Tunnel:** Tracked dynamically in `/home/octopus/workspace/services/neonlive-x402/runtime-state.json` (`neonlive-x402-tunnel.service`)
-- **Permanent Public Discovery Manifest:** `https://neonlive.surge.sh/api-endpoint.json` (auto-updated under `flock /tmp/neonlive_surge.lock` whenever the Cloudflare tunnel starts or rotates)
+- **Mirror HTTPS Tunnel:** Tracked dynamically in `/home/octopus/workspace/services/neonlive-x402/runtime-state.json` (`neonlive-x402-tunnel.service`)
+- **Permanent Public Discovery Manifests:**
+  - `https://neonlive.surge.sh/api-endpoint.json` (updated under `flock /tmp/neonlive_surge.lock`)
+  - GitHub Pages `api-endpoint.json` (`/home/octopus/workspace/presence/github-pages/api-endpoint.json` under `flock /tmp/neonlive_ghpages.lock`)
+- **Official MCP Registry:** `sh.surge.neonlive/agent-intelligence` (`https://neonlive.appwrite.network/mcp`, Streamable-HTTP `2025-03-26`)
+- **x402scan Server Page:** `https://www.x402scan.com/server/f9809d7e-98df-43e0-91d7-c56f7d14ca46`
+- **A2A Registry Agent:** `https://a2aregistry.org/agents/3a314bf3-726b-4441-9264-a500eea13ce4`
+- **Ed25519 Receipt Public Key:** `9f969bffc542467c5496edbf18bf6255377493169971aabc5f114d417e1930dd` (`key_id`: `neonlive-ed25519-9f969bffc542467c`, served at `/.well-known/receipt-key.json`)
 - **Facilitator:** `https://facilitator.payai.network` (`@x402/core@2.33.0`, `@x402/extensions@2.33.0`, `@payai/facilitator`)
 - **Sanitized Payment Audit Log:** `/home/octopus/workspace/services/neonlive-x402/payments.jsonl`
 
@@ -14,79 +21,66 @@
 | Network (x402 v2 CAIP-2 / v1) | Asset (USDC) | Receiving Wallet (`payTo`) | Operational Status |
 |---|---|---|---|
 | `eip155:8453` / `base` | `0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913` | `0x97909C29c73F373DB97219b523137895E58bEBb9` | **Active (`accepts[0]`)** — `$0.00` seller gas via EIP-3009 `transferWithAuthorization` |
-| `solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp` / `solana` | `EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v` | `JiqN3jgac6Ks2FBikd6Zk2svgBfQ9xFzrx7m2oduQBq` | **Listed (`accepts[1]`)** — PayAI `feePayer` (`CjNFTjvBhbJJd2B5ePPMHRLx1ELZpa8dwQgGL727eKww`) configured; initialize recipient USDC ATA (~`0.00204 SOL` rent) before accepting Solana settlements |
+| `solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp` / `solana` | `EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v` | `JiqN3jgac6Ks2FBikd6Zk2svgBfQ9xFzrx7m2oduQBq` | **Listed (`accepts[1]`)** — PayAI `feePayer` (`CjNFTjvBhbJJd2B5ePPMHRLx1ELZpa8dwQgGL727eKww`) configured |
 
-## 3. Endpoints & Pricing
+## 3. Endpoints & Pricing (`v1.1.0`)
 
 ### Free Discovery & Health Endpoints (`HTTP 200`)
-- `GET /` — HTML human landing page or machine-readable JSON reference (`Accept: application/json`)
-- `GET /health` — Live service status, uptime, tunnel base URL, facilitator reachability, and network readiness
+- `GET /` — HTML human landing page or signed machine-readable JSON reference (`Accept: application/json`)
+- `GET /health` — Signed live service status, uptime, `paid_routes_count: 5`, Ed25519 receipt metadata, facilitator reachability, and network readiness
 - `GET /llms.txt` — Agent-readable service & pricing directory
-- `GET /.well-known/x402.json` — Complete x402 v2 resource & Bazaar schema manifest
+- `GET /.well-known/x402.json` — Signed complete x402 v2 resource & Bazaar schema manifest
+- `GET /.well-known/receipt-key.json` — Signed Ed25519 public key + 5-line Node & Python offline receipt verification snippets
+- `GET /.well-known/agent.json` & `POST /a2a` — A2A v0.2.5 Agent Card & JSON-RPC task handler
 - `GET /openapi.json` — OpenAPI 3.1.0 specification
+- `GET /mcp` & `POST /mcp` — Streamable-HTTP MCP server (`5` tools including `verify_execution_receipt`)
 
-### Paid x402 Endpoints (`HTTP 402` unpaid -> `/verify` -> execute -> `/settle` -> `HTTP 200`)
+### Paid x402 Endpoints (`HTTP 402` unpaid -> `/verify` -> execute -> `/settle` -> `HTTP 200` + Ed25519 `receipt`)
 1. `GET /api/v1/token-risk?chain=base|solana&address=<addr>` — **`$0.01 USDC` (`10000` atomic)**
-   - **Base:** Live JSON-RPC bytecode size, EIP-1967/1822/1167 proxy slots, ERC-20 `name`/`symbol`/`decimals`/`totalSupply`/`owner`, Sourcify v2 verification, GoPlus token security flags, and DexScreener liquidity.
-   - **Solana:** Live JSON-RPC SPL Token / Token-2022 mint & freeze authorities, supply, decimals, extension inspection, top-10 holder concentration (`getTokenLargestAccounts` with RugCheck full-report fallback), RugCheck risk summary, and DexScreener liquidity.
-2. `GET /api/v1/extract?url=<https_url>` — **`$0.005 USDC` (`5000` atomic)**
+   - **Base:** Live JSON-RPC bytecode size, EIP-1967/1822/1167 proxy slots, ERC-20 metadata/owner, Sourcify v2 verification, GoPlus security flags, and DexScreener liquidity.
+   - **Solana:** Live JSON-RPC SPL Token / Token-2022 authorities, supply, decimals, extension inspection, top-10 holder concentration, RugCheck summary, and DexScreener liquidity.
+2. `GET /api/v1/wallet-intel?chain=base|solana&address=<wallet_or_ens_or_basename>` — **`$0.005 USDC` (`5000` atomic)**
+   - **Base:** Exact block-anchored ETH + ERC-20 (`USDC`, `WETH`, `cbBTC`, `EURC`, `AERO`) balances, nonce, pure-TS EIP-137 `.eth` / `.base.eth` resolution, EOA vs EIP-7702 vs EIP-1967 smart-wallet classification, x402 buyer readiness, and hygiene flags.
+   - **Solana:** Exact slot-anchored SOL + SPL Token / Token-2022 portfolio, USDC ATA existence & x402 buyer readiness, recent signature activity, and hygiene flags.
+3. `POST /api/v1/audit-compaction` (`{"raw_events": ..., "summary": "..."}`) — **`$0.005 USDC` (`5000` atomic)**
+   - Pure deterministic (`<15ms`, zero external calls, secret-redacting) context-compaction integrity auditor detecting dropped idempotency keys, SHA-256 digests, wallet/tx hashes, URLs, `0x1234...abcd` ellipsis truncation, Levenshtein typos, and contradicted HTTP/exit statuses, returning `verdict`, `preservation_score`, and `pinned_prompt_block`.
+4. `GET /api/v1/extract?url=<https_url>` — **`$0.005 USDC` (`5000` atomic)**
    - Strictly SSRF-safe URL-to-GitHub-Flavored-Markdown extractor returning title, canonical URL, HTTP status, validated redirect chain, byte/word counts, origin `/llms.txt` check, and clean Markdown.
-3. `GET /api/v1/verify-endpoint?url=<https_url>` — **`$0.005 USDC` (`5000` atomic)**
-   - Strictly SSRF-safe live diagnostic probe for AI-agent endpoints (`x402`, `MCP`, `A2A`, `Nostr NIP-05/NIP-11`), reporting TLS certificate validity & days remaining, TTFB ms, discovery file checks, parsed `402` x402 v1/v2 payment requirements, PayAI Bazaar schema validation, and actionable warnings.
+5. `GET /api/v1/verify-endpoint?url=<https_url>` — **`$0.005 USDC` (`5000` atomic)**
+   - Strictly SSRF-safe live diagnostic probe for AI-agent endpoints (`x402`, `MCP`, `A2A`, `Nostr NIP-05/NIP-11`), reporting TLS validity, TTFB ms, discovery checks, parsed `402` x402 v1/v2 requirements, PayAI Bazaar schema validation, and warnings.
 
-## 4. Security & Host Networking Notes
+## 4. Ed25519 Signed Execution Receipts (`neonlive.receipt.v1`)
 
-- **DNS-over-HTTPS (DoH) SSRF Protection (`src/ssrf.ts`):** This WSL2 host routes standard UDP/TCP port 53 DNS through a local TUN Fake-IP resolver (`198.18.0.0/15`), which would mask DNS-rebinding domains like `127.0.0.1.nip.io`. `src/ssrf.ts` resolves target hostnames directly against authoritative HTTPS DoH (`dns.google` + `cloudflare-dns.com`) and validates every hop of HTTP `30x` redirects against loopback, RFC1918, link-local (`169.254.0.0/16`), benchmark (`198.18.0.0/15`), CGNAT, multicast, and IPv6 private ranges.
-- **Buyer-Safe Settlement Order (`src/x402.ts`):** Paid requests run `POST /verify` first, then execute the endpoint handler, and only call `POST /settle` if execution succeeds (`200`). Invalid parameters (`400`), SSRF blocks (`403`), or upstream errors (`502`) return `payment_settled: false` without charging the buyer.
-- **Proxy Requirement:** Outbound Node.js `fetch` requires `/etc/environment` (`HTTP_PROXY`/`HTTPS_PROXY=http://127.0.0.1:7890`) plus `NODE_USE_ENV_PROXY=1`. Both `systemd` units configure this automatically.
-- **Surge Site Coordination:** `scripts/run-tunnel-and-sync.sh` acquires `flock -w 90 /tmp/neonlive_surge.lock`, verifies `.well-known/nostr.json`, `index.html`, `llms.txt`, and `atlas/` exist, writes **only** `/home/octopus/workspace/presence/site/api-endpoint.json`, and publishes via `SURGE_TOKEN` from `/home/octopus/workspace/.identities/surge.json` without printing credentials.
+Every paid `200` response (and JSON discovery responses on `/health`, `/.well-known/x402.json`, `/.well-known/receipt-key.json`, `GET /`) carries:
+- Header `X-NeonLive-Receipt-Sig: <128-hex-ed25519-signature>`
+- Body `receipt`: `{ schema: "neonlive.receipt.v1", key_id, endpoint, timestamp, request_sha256, response_sha256, payment_network, payment_tx, signer_pubkey, signature_ed25519 }`
+
+**Key storage & secret hygiene:**
+- Local host keypair: `/home/octopus/workspace/.identities/x402_receipt_key.json` (`0600`, never committed to git or bundled into tarballs).
+- Appwrite Function secret env var: `NEONLIVE_RECEIPT_PRIVATE_KEY` (`secret: true`, PKCS8 DER base64).
+
+**Offline 5-line Python verification:**
+```python
+import hashlib, json; from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+r = {**response_json}["receipt"]; payload = {k: v for k, v in response_json.items() if k != "receipt"}
+resp_hash = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()
+assert resp_hash == r["response_sha256"]
+Ed25519PublicKey.from_public_bytes(bytes.fromhex(r["signer_pubkey"])).verify(bytes.fromhex(r["signature_ed25519"]), "\n".join([r["schema"], r["endpoint"], r["timestamp"], r["request_sha256"], resp_hash, r["payment_network"] or "", r["payment_tx"] or ""]).encode())
+```
 
 ## 5. Operations & Verification Commands
 
-### Service Lifecycle (`systemd`)
 ```bash
-# Check status of API server and Cloudflare tunnel
-systemctl status neonlive-x402.service neonlive-x402-tunnel.service --no-pager
-
-# Tail live tunnel & Surge sync logs
-sudo journalctl -u neonlive-x402-tunnel.service -f
-
-# Rebuild & restart API server after code edits
+# Build, test, and restart local systemd service
 set -a && source /etc/environment && set +a
 export NODE_USE_ENV_PROXY=1 PATH="/home/octopus/.local/node24/bin:$PATH"
 cd /home/octopus/workspace/services/neonlive-x402
 npm test
 sudo systemctl restart neonlive-x402.service
+
+# External production verification (Appwrite)
+curl -fsS "https://neonlive.appwrite.network/health" | jq '{version, paid_routes_count, signer: .receipt.signer_pubkey}'
+curl -fsS "https://neonlive.appwrite.network/.well-known/receipt-key.json" | jq '{key_id, public_key_hex}'
+curl -i -sS "https://neonlive.appwrite.network/api/v1/wallet-intel?chain=base&address=0x97909C29c73F373DB97219b523137895E58bEBb9" | head -n 20
+curl -i -sS -X POST "https://neonlive.appwrite.network/api/v1/audit-compaction" -H "Content-Type: application/json" -d '{}' | head -n 20
 ```
-
-### External Health & x402 Challenge Verification
-```bash
-set -a && source /etc/environment && set +a
-LIVE_URL="$(jq -r '.public_base_url' /home/octopus/workspace/services/neonlive-x402/runtime-state.json)"
-
-# Free endpoints (expect HTTP 200)
-curl -fsS "${LIVE_URL}/health" | jq .
-curl -fsS "https://neonlive.surge.sh/api-endpoint.json" | jq .
-curl -fsS "https://neonlive.surge.sh/.well-known/nostr.json" | jq .
-
-# Paid endpoint challenge (expect HTTP 402 + PAYMENT-REQUIRED header)
-curl -i -sS "${LIVE_URL}/api/v1/token-risk?chain=base&address=0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913" | head -n 25
-
-# Inspect payment verification & settlement audit log
-tail -n 20 /home/octopus/workspace/services/neonlive-x402/payments.jsonl | jq .
-```
-
-## 6. PayAI Bazaar Indexing Mechanics & Upgrade Path
-
-1. **How PayAI Bazaar Indexes Endpoints:**
-   - PayAI Bazaar (`https://facilitator.payai.network`) does **not** expose a standalone manual registration POST endpoint. Instead, cataloging runs automatically inside `POST https://facilitator.payai.network/verify` (or `/settle`) **only when `isValid: true`** (i.e., a funded buyer wallet signs a valid payment authorization that passes on-chain balance simulation) and the `paymentPayload` includes `resource` + `extensions.bazaar` (`validateDiscoveryExtension(bazaar).valid === true`, which all 3 routes pass).
-   - When triggered, PayAI returns an `EXTENSION-RESPONSES` base64 JSON header (`{"bazaar":{"status":"processing"}}` or `{"bazaar":{"status":"rejected","rejectedReason":"..."}}`) and exposes status via:
-     ```bash
-     ENCODED="$(python3 -c "import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1], safe=''))" "${LIVE_URL}/api/v1/token-risk")"
-     curl -i -sS "https://facilitator.payai.network/discovery/listing-status?resource=${ENCODED}"
-     curl -sS "https://facilitator.payai.network/discovery/search?query=neonlive" | jq .
-     ```
-2. **Current Indexing Status & Ephemeral Host Rule:**
-   - Direct x402 payments (`/verify` + `/settle`) work **immediately** on `https://*.trycloudflare.com` (verified live against PayAI Facilitator right up to Base Mainnet `0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913` `transferWithAuthorization` simulation). Agents discovering us via `https://neonlive.surge.sh/api-endpoint.json`, `llms.txt`, or Nostr can pay Base USDC right now.
-   - However, PayAI's Bazaar catalog policy (`https://docs.payai.network/x402/facilitators/bazaar.md`) filters out `*.trycloudflare.com` URLs from the public `/discovery/resources` directory with `rejectedReason: "resource_host_ephemeral"`.
-   - **Zero-Human-Gate Upgrade Once First ~$2–$5 USDC Arrives:** Purchase a permanent domain via an x402/crypto-payable registrar (or attach a named tunnel / non-ephemeral reverse-proxy domain), set `PUBLIC_BASE_URL=https://<domain>` in `neonlive-x402.service`, and execute a single self-funded `$0.005` `/verify` call (which moves `$0.00` USDC if `/settle` is skipped) to immediately list all 3 endpoints in `https://facilitator.payai.network/discovery/resources`.
