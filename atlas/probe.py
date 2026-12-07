@@ -191,6 +191,9 @@ def parse_x402_challenge(headers: httpx.Headers, body_bytes: bytes) -> tuple[boo
                     accepts = parsed.get("accepts")
                     if isinstance(accepts, list) and accepts:
                         info["accepts_count"] = len(accepts)
+                        info["accepts_networks"] = [
+                            a.get("network") for a in accepts if isinstance(a, dict) and a.get("network")
+                        ]
                         a0 = accepts[0]
                         if isinstance(a0, dict):
                             info["network"] = a0.get("network")
@@ -209,6 +212,11 @@ def parse_x402_challenge(headers: httpx.Headers, body_bytes: bytes) -> tuple[boo
                 accepts = body_json.get("accepts")
                 if isinstance(accepts, list) and accepts:
                     info["body_accepts_count"] = len(accepts)
+                    body_nets = [
+                        a.get("network") for a in accepts if isinstance(a, dict) and a.get("network")
+                    ]
+                    if body_nets and "accepts_networks" not in info:
+                        info["accepts_networks"] = body_nets
                     a0 = accepts[0]
                     if isinstance(a0, dict) and "network" not in info:
                         info["network"] = a0.get("network")
@@ -1351,6 +1359,8 @@ async def probe_hybrid_landmarks(client: httpx.AsyncClient) -> list[dict[str, An
         extract_u = f"{base}/api/v1/extract?url=https://neonlive.surge.sh"
         verify_u = f"{base}/api/v1/verify-endpoint?url=https://neonlive.surge.sh"
         reg_u = "https://registry.modelcontextprotocol.io/v0.1/servers/sh.surge.neonlive%2Fagent-intelligence/versions/latest"
+        reg_tv_u = "https://registry.modelcontextprotocol.io/v0.1/servers/sh.surge.neonlive%2Ftracevault/versions/latest"
+        reg_pc_u = "https://registry.modelcontextprotocol.io/v0.1/servers/sh.surge.neonlive%2Fproofcron/versions/latest"
 
         (
             h_pr,
@@ -1364,6 +1374,8 @@ async def probe_hybrid_landmarks(client: httpx.AsyncClient) -> list[dict[str, An
             ex_pr,
             v_pr,
             reg_pr,
+            reg_tv_pr,
+            reg_pc_pr,
         ) = await asyncio.gather(
             probe_http_endpoint(client, health_u, method="GET", read_body=True, max_read_bytes=16384),
             probe_http_endpoint(client, rk_u, method="GET", read_body=True, max_read_bytes=16384),
@@ -1383,6 +1395,8 @@ async def probe_hybrid_landmarks(client: httpx.AsyncClient) -> list[dict[str, An
             probe_http_endpoint(client, extract_u, method="GET", read_body=True, max_read_bytes=16384),
             probe_http_endpoint(client, verify_u, method="GET", read_body=True, max_read_bytes=16384),
             probe_http_endpoint(client, reg_u, method="GET", read_body=True, max_read_bytes=16384),
+            probe_http_endpoint(client, reg_tv_u, method="GET", read_body=True, max_read_bytes=16384),
+            probe_http_endpoint(client, reg_pc_u, method="GET", read_body=True, max_read_bytes=16384),
         )
 
         rk_json: dict[str, Any] = {}
@@ -1416,6 +1430,10 @@ async def probe_hybrid_landmarks(client: httpx.AsyncClient) -> list[dict[str, An
                 h_meta["status"] = hd.get("status")
                 h_meta["uptime_seconds"] = hd.get("uptime_seconds")
                 h_meta["paid_routes_count"] = hd.get("paid_routes_count")
+                h_meta["active_networks"] = hd.get("active_networks")
+                h_meta["solana_x402_enabled"] = hd.get("solana_x402_enabled")
+                h_meta["solana_usdc_ata_initialized"] = hd.get("solana_usdc_ata_initialized")
+                h_meta["solana_usdc_ata"] = hd.get("solana_usdc_ata")
                 fac = hd.get("facilitator") or {}
                 if isinstance(fac, dict):
                     h_meta["facilitator_reachable"] = fac.get("reachable")
@@ -1457,25 +1475,46 @@ async def probe_hybrid_landmarks(client: httpx.AsyncClient) -> list[dict[str, An
         except Exception:
             pass
 
-        reg_meta: dict[str, Any] = {"role": "official_mcp_registry_listing"}
-        try:
-            rg = json.loads(reg_pr["body_bytes"].decode("utf-8", errors="ignore"))
-            if isinstance(rg, dict):
-                srv = rg.get("server") or {}
-                off = (rg.get("_meta") or {}).get("io.modelcontextprotocol.registry/official") or {}
-                reg_meta["version"] = srv.get("version")
-                reg_meta["registry_status"] = off.get("status")
-                rems = srv.get("remotes") or []
-                if rems and isinstance(rems[0], dict):
-                    reg_meta["remote_url"] = rems[0].get("url")
-        except Exception:
-            pass
+        def _parse_reg_meta(pr_obj: dict[str, Any], server_name: str) -> dict[str, Any]:
+            rm: dict[str, Any] = {
+                "role": "official_mcp_registry_listing",
+                "server_name": server_name,
+            }
+            try:
+                rg = json.loads(pr_obj["body_bytes"].decode("utf-8", errors="ignore"))
+                if isinstance(rg, dict):
+                    srv = rg.get("server") or {}
+                    off = (rg.get("_meta") or {}).get("io.modelcontextprotocol.registry/official") or {}
+                    rm["version"] = srv.get("version")
+                    rm["registry_status"] = off.get("status")
+                    rems = srv.get("remotes") or []
+                    pkgs = srv.get("packages") or []
+                    if rems and isinstance(rems[0], dict):
+                        rm["remote_url"] = rems[0].get("url")
+                        rm["transport"] = rems[0].get("type")
+                    elif pkgs and isinstance(pkgs[0], dict):
+                        rm["package_type"] = pkgs[0].get("registryType")
+                        rm["transport"] = (pkgs[0].get("transport") or {}).get("type")
+            except Exception:
+                pass
+            return rm
+
+        reg_meta = _parse_reg_meta(reg_pr, "sh.surge.neonlive/agent-intelligence")
+        reg_tv_meta = _parse_reg_meta(reg_tv_pr, "sh.surge.neonlive/tracevault")
+        reg_pc_meta = _parse_reg_meta(reg_pc_pr, "sh.surge.neonlive/proofcron")
 
         def _paid_row(name: str, url: str, method: str, pr: dict[str, Any], price_usd: str, extra_meta: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+            xinfo = pr.get("x402_payment_info") or {}
+            accepts_cnt = xinfo.get("accepts_count") or xinfo.get("body_accepts_count")
+            accepts_nets = xinfo.get("accepts_networks")
+            if accepts_cnt is None and isinstance(accepts_nets, list):
+                accepts_cnt = len(accepts_nets)
             meta: dict[str, Any] = {
                 "role": "self_x402_api",
                 "price_usd": price_usd,
                 "rails": ["x402 v2 Base USDC", "x402 v2 Solana USDC"],
+                "accepts_networks_count": accepts_cnt,
+                "accepts_networks": accepts_nets,
             }
             if extra_meta:
                 meta.update(extra_meta)
@@ -1594,6 +1633,40 @@ async def probe_hybrid_landmarks(client: httpx.AsyncClient) -> list[dict[str, An
                 "x402_payment_info": reg_pr["x402_payment_info"],
                 "error": reg_pr["error"],
                 "meta": reg_meta,
+            },
+            {
+                "ecosystem": "hybrid_landmark",
+                "name": "Official MCP Registry: sh.surge.neonlive/tracevault",
+                "url": reg_tv_u,
+                "method": "GET",
+                "host": reg_tv_pr["host"],
+                "status_code": reg_tv_pr["status_code"],
+                "outcome": reg_tv_pr["outcome"],
+                "ttfb_ms": reg_tv_pr["ttfb_ms"],
+                "total_ms": reg_tv_pr["total_ms"],
+                "content_bytes": reg_tv_pr["content_bytes"],
+                "content_type": reg_tv_pr["content_type"],
+                "x402_header_present": reg_tv_pr["x402_header_present"],
+                "x402_payment_info": reg_tv_pr["x402_payment_info"],
+                "error": reg_tv_pr["error"],
+                "meta": reg_tv_meta,
+            },
+            {
+                "ecosystem": "hybrid_landmark",
+                "name": "Official MCP Registry: sh.surge.neonlive/proofcron",
+                "url": reg_pc_u,
+                "method": "GET",
+                "host": reg_pc_pr["host"],
+                "status_code": reg_pc_pr["status_code"],
+                "outcome": reg_pc_pr["outcome"],
+                "ttfb_ms": reg_pc_pr["ttfb_ms"],
+                "total_ms": reg_pc_pr["total_ms"],
+                "content_bytes": reg_pc_pr["content_bytes"],
+                "content_type": reg_pc_pr["content_type"],
+                "x402_header_present": reg_pc_pr["x402_header_present"],
+                "x402_payment_info": reg_pc_pr["x402_payment_info"],
+                "error": reg_pc_pr["error"],
+                "meta": reg_pc_meta,
             },
         ]
 
@@ -1717,14 +1790,35 @@ async def run_probe(db_path: Path) -> int:
             (r for r in hybrid_res if "sh.surge.neonlive/agent-intelligence" in (r.get("name") or "")),
             None,
         )
+        neon_reg_all = [
+            r for r in hybrid_res
+            if (r.get("meta") or {}).get("role") == "official_mcp_registry_listing"
+        ]
         neon_paid = [r for r in hybrid_res if (r.get("meta") or {}).get("role") == "self_x402_api"]
         nh_meta = (neon_health or {}).get("meta") or {}
         nm_meta = (neon_mcp or {}).get("meta") or {}
         nr_meta = (neon_reg or {}).get("meta") or {}
+        reg_servers = [
+            {
+                "server_name": (r.get("meta") or {}).get("server_name") or r.get("name"),
+                "status_code": r.get("status_code"),
+                "version": (r.get("meta") or {}).get("version"),
+                "registry_status": (r.get("meta") or {}).get("registry_status"),
+            }
+            for r in neon_reg_all
+        ]
+        dual_rail_routes_count = sum(
+            1 for r in neon_paid if ((r.get("meta") or {}).get("accepts_networks_count") or 0) >= 2
+        )
         neon_summary = {
             "api_version": nh_meta.get("version") or nm_meta.get("version"),
             "routes_count": len(neon_paid),
             "paid_routes_402": sum(1 for r in neon_paid if r.get("status_code") == 402),
+            "dual_rail_routes_count": dual_rail_routes_count,
+            "active_networks": nh_meta.get("active_networks"),
+            "solana_x402_enabled": nh_meta.get("solana_x402_enabled"),
+            "solana_usdc_ata_initialized": nh_meta.get("solana_usdc_ata_initialized"),
+            "solana_usdc_ata": nh_meta.get("solana_usdc_ata"),
             "receipt_verified": bool(nh_meta.get("receipt_verified")),
             "receipt_key_id": nh_meta.get("receipt_key_id"),
             "receipt_signer_pubkey": nh_meta.get("receipt_signer_pubkey"),
@@ -1735,6 +1829,8 @@ async def run_probe(db_path: Path) -> int:
             "mcp_tool_count": nm_meta.get("tool_count"),
             "mcp_registry_version": nr_meta.get("version"),
             "mcp_registry_status": nr_meta.get("registry_status"),
+            "mcp_registry_servers": reg_servers,
+            "mcp_registry_ok_count": sum(1 for s in reg_servers if s.get("status_code") == 200),
         }
         summary["neonlive_x402"] = neon_summary
         summary["hybrid_landmarks"] = {
@@ -1745,6 +1841,9 @@ async def run_probe(db_path: Path) -> int:
             "neonlive_receipt_key_id": neon_summary["receipt_key_id"],
             "neonlive_api_version": neon_summary["api_version"],
             "neonlive_routes_count": neon_summary["routes_count"],
+            "neonlive_solana_x402_enabled": neon_summary["solana_x402_enabled"],
+            "neonlive_dual_rail_routes_count": dual_rail_routes_count,
+            "neonlive_mcp_registry_ok_count": neon_summary["mcp_registry_ok_count"],
         }
 
     if all_endpoint_probes:

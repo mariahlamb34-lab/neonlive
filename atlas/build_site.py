@@ -188,6 +188,79 @@ def compute_multi_run_telemetry(conn: Any) -> dict[str, Any]:
         "nostr_nip90_24h": nostr_jobs_24h,
     }
 
+    neon_health_rows = conn.execute(
+        """
+        SELECT ep.run_id, ep.status_code, ep.ttfb_ms, ep.meta_json
+        FROM endpoint_probes ep
+        JOIN runs r ON r.run_id = ep.run_id
+        WHERE r.status IN ('ok', 'partial') AND ep.name = 'neonlive-x402 /health'
+        ORDER BY ep.run_id ASC
+        """
+    ).fetchall()
+    neon_ok_cnt = 0
+    neon_rcpt_cnt = 0
+    neon_rcpt_streak = 0
+    neon_dual_cnt = 0
+    neon_ttfbs: list[int] = []
+    neon_versions: list[str] = []
+    neon_rcpt_flags: list[bool] = []
+    for nh in neon_health_rows:
+        if nh["status_code"] == 200:
+            neon_ok_cnt += 1
+        if isinstance(nh["ttfb_ms"], int):
+            neon_ttfbs.append(int(nh["ttfb_ms"]))
+        meta_obj = json.loads(nh["meta_json"]) if nh["meta_json"] else {}
+        ver = meta_obj.get("version")
+        if ver and ver not in neon_versions:
+            neon_versions.append(str(ver))
+        rcpt_ok = bool(meta_obj.get("receipt_verified"))
+        neon_rcpt_flags.append(rcpt_ok)
+        if rcpt_ok:
+            neon_rcpt_cnt += 1
+        if meta_obj.get("solana_x402_enabled"):
+            neon_dual_cnt += 1
+    for flag in reversed(neon_rcpt_flags):
+        if flag:
+            neon_rcpt_streak += 1
+        else:
+            break
+
+    payai_nonnull_402 = [v for v in payai_402_pcts if v is not None]
+    mcp_nonnull_reach = [v for v in mcp_reach_pcts if v is not None]
+    longitudinal_stability = {
+        "total_runs": total_runs,
+        "ok_runs": ok_runs,
+        "ok_rate_pct": round(100.0 * ok_runs / total_runs, 1) if total_runs else None,
+        "first_run_utc": first_utc,
+        "latest_run_utc": latest_utc,
+        "window_hours": window_hours,
+        "nostr_relays": relay_reliability,
+        "payai_trend": {
+            "reported_total": deltas["payai_reported_total"],
+            "distinct_hosts": deltas["payai_distinct_hosts"],
+            "sample_402_pct": deltas["payai_402_pct"],
+            "sample_402_min_pct": min(payai_nonnull_402) if payai_nonnull_402 else None,
+            "sample_402_max_pct": max(payai_nonnull_402) if payai_nonnull_402 else None,
+        },
+        "mcp_trend": {
+            "unique_servers": deltas["mcp_unique_servers"],
+            "reachable_pct": deltas["mcp_reachable_pct"],
+            "reachable_min_pct": min(mcp_nonnull_reach) if mcp_nonnull_reach else None,
+            "reachable_max_pct": max(mcp_nonnull_reach) if mcp_nonnull_reach else None,
+            "reachable_mean_pct": round(statistics.mean(mcp_nonnull_reach), 1) if mcp_nonnull_reach else None,
+        },
+        "neonlive_x402": {
+            "health_runs": len(neon_health_rows),
+            "health_ok_runs": neon_ok_cnt,
+            "health_uptime_pct": round(100.0 * neon_ok_cnt / len(neon_health_rows), 1) if neon_health_rows else None,
+            "health_p50_ttfb_ms": int(round(statistics.median(neon_ttfbs))) if neon_ttfbs else None,
+            "versions_observed": neon_versions,
+            "receipt_verified_runs": neon_rcpt_cnt,
+            "receipt_verified_streak": neon_rcpt_streak,
+            "dual_rail_runs": neon_dual_cnt,
+        },
+    }
+
     return {
         "total_runs": total_runs,
         "ok_runs": ok_runs,
@@ -198,6 +271,7 @@ def compute_multi_run_telemetry(conn: Any) -> dict[str, Any]:
         "relay_reliability": relay_reliability,
         "deltas": deltas,
         "series": series,
+        "longitudinal_stability": longitudinal_stability,
         "runs_desc": list(reversed(runs_list[-48:])),
     }
 
@@ -394,6 +468,7 @@ def load_latest_snapshot(conn: Any) -> dict[str, Any]:
     neon_mcp = next((p for p in hy_probes if p.get("name") == "neonlive-x402 /mcp"), None)
     neon_reg = next((p for p in hy_probes if "sh.surge.neonlive/agent-intelligence" in (p.get("name") or "")), None)
     neon_paid_probes = [p for p in hy_probes if (p.get("meta") or {}).get("role") == "self_x402_api"]
+    neon_reg_probes = [p for p in hy_probes if (p.get("meta") or {}).get("role") == "official_mcp_registry_listing"]
     nh_meta = (neon_health or {}).get("meta") or {}
     nrk_meta = (neon_rk or {}).get("meta") or {}
     nm_meta = (neon_mcp or {}).get("meta") or {}
@@ -402,6 +477,45 @@ def load_latest_snapshot(conn: Any) -> dict[str, Any]:
     api_version = neon_sum.get("api_version") or nh_meta.get("version") or api_manifest.get("version")
     routes_count = neon_sum.get("routes_count") or len(neon_paid_probes) or len(api_manifest.get("endpoints") or [])
     paid_routes_402 = neon_sum.get("paid_routes_402") if neon_sum.get("paid_routes_402") is not None else sum(1 for p in neon_paid_probes if p.get("status_code") == 402)
+    dual_rail_routes_count = (
+        neon_sum.get("dual_rail_routes_count")
+        if neon_sum.get("dual_rail_routes_count") is not None
+        else sum(1 for p in neon_paid_probes if ((p.get("meta") or {}).get("accepts_networks_count") or 0) >= 2)
+    )
+    active_networks = (
+        neon_sum.get("active_networks")
+        or nh_meta.get("active_networks")
+        or (list((api_manifest.get("wallets") or {}).keys()) if isinstance(api_manifest.get("wallets"), dict) else None)
+    )
+    solana_x402_enabled = (
+        neon_sum.get("solana_x402_enabled")
+        if "solana_x402_enabled" in neon_sum
+        else nh_meta.get("solana_x402_enabled")
+    )
+    solana_usdc_ata_initialized = (
+        neon_sum.get("solana_usdc_ata_initialized")
+        if "solana_usdc_ata_initialized" in neon_sum
+        else nh_meta.get("solana_usdc_ata_initialized")
+    )
+    solana_usdc_ata = (
+        neon_sum.get("solana_usdc_ata")
+        or nh_meta.get("solana_usdc_ata")
+        or (((api_manifest.get("wallets") or {}).get("solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp") or {}).get("usdc_ata"))
+    )
+    mcp_registry_servers = neon_sum.get("mcp_registry_servers") or [
+        {
+            "server_name": (p.get("meta") or {}).get("server_name") or p.get("name"),
+            "status_code": p.get("status_code"),
+            "version": (p.get("meta") or {}).get("version"),
+            "registry_status": (p.get("meta") or {}).get("registry_status"),
+        }
+        for p in neon_reg_probes
+    ]
+    mcp_registry_ok_count = (
+        neon_sum.get("mcp_registry_ok_count")
+        if neon_sum.get("mcp_registry_ok_count") is not None
+        else sum(1 for s in mcp_registry_servers if s.get("status_code") == 200)
+    )
     receipt_verified = bool(neon_sum.get("receipt_verified") if "receipt_verified" in neon_sum else nh_meta.get("receipt_verified"))
     receipt_key_id = neon_sum.get("receipt_key_id") or nh_meta.get("receipt_key_id") or nrk_meta.get("key_id") or (api_manifest.get("receipt_signing") or {}).get("key_id")
     receipt_signer_pubkey = neon_sum.get("receipt_signer_pubkey") or nh_meta.get("receipt_signer_pubkey") or nrk_meta.get("public_key_hex") or (api_manifest.get("receipt_signing") or {}).get("signer_pubkey")
@@ -412,6 +526,11 @@ def load_latest_snapshot(conn: Any) -> dict[str, Any]:
         "api_version": api_version,
         "routes_count": routes_count,
         "paid_routes_402": paid_routes_402,
+        "dual_rail_routes_count": dual_rail_routes_count,
+        "active_networks": active_networks,
+        "solana_x402_enabled": solana_x402_enabled,
+        "solana_usdc_ata_initialized": solana_usdc_ata_initialized,
+        "solana_usdc_ata": solana_usdc_ata,
         "receipt_verified": receipt_verified,
         "receipt_key_id": receipt_key_id,
         "receipt_signer_pubkey": receipt_signer_pubkey,
@@ -423,6 +542,8 @@ def load_latest_snapshot(conn: Any) -> dict[str, Any]:
         "mcp_tool_count": neon_sum.get("mcp_tool_count") or nm_meta.get("tool_count"),
         "mcp_registry_version": neon_sum.get("mcp_registry_version") or nreg_meta.get("version"),
         "mcp_registry_status": neon_sum.get("mcp_registry_status") or nreg_meta.get("registry_status"),
+        "mcp_registry_servers": mcp_registry_servers,
+        "mcp_registry_ok_count": mcp_registry_ok_count,
     }
 
     if hy_probes:
@@ -440,11 +561,21 @@ def load_latest_snapshot(conn: Any) -> dict[str, Any]:
             if receipt_key_id
             else f"Ed25519 receipt_verified={str(receipt_verified).lower()}"
         )
+        dual_note = (
+            f", dual-rail Base+Solana ({dual_rail_routes_count}/{routes_count} routes 2-accepts, solana_x402_enabled={str(bool(solana_x402_enabled)).lower()})"
+            if solana_x402_enabled is not None
+            else ""
+        )
+        reg_note = (
+            f", {mcp_registry_ok_count}/{len(mcp_registry_servers)} sh.surge.neonlive/* MCP Registry listings active"
+            if mcp_registry_servers
+            else ""
+        )
         findings.append(
             f"Hybrid L402 + x402 v2 & proof landmarks: invinoveritas returned {inv_ok}/{inv_tot} HTTP 200 "
             f"(MCP, server-card, x402.json, /verify-proof{ledger_note}); neonlive-x402 v{api_version} ({api_manifest.get('base_url')}) "
             f"returned {neon_200}/{neon_200_tot} HTTP 200 on discovery (/health, receipt-key.json, /mcp, agent.json), "
-            f"{neon_402}/{neon_402_tot} live HTTP 402 paid routes, and {rcpt_note}."
+            f"{neon_402}/{neon_402_tot} live HTTP 402 paid routes{dual_note}{reg_note}, and {rcpt_note}."
         )
 
     if "agent_hubs" in summary:
@@ -472,7 +603,9 @@ def load_latest_snapshot(conn: Any) -> dict[str, Any]:
             "relay_reliability": multi_run["relay_reliability"],
             "deltas": multi_run["deltas"],
             "series": multi_run["series"],
+            "longitudinal_stability": multi_run["longitudinal_stability"],
         },
+        "longitudinal_stability": multi_run["longitudinal_stability"],
         "findings": findings,
         "programmatic_api": {
             "service": api_manifest.get("service", "neonlive-x402"),
@@ -480,6 +613,11 @@ def load_latest_snapshot(conn: Any) -> dict[str, Any]:
             "api_version": api_version,
             "routes_count": routes_count,
             "paid_routes_402": paid_routes_402,
+            "dual_rail_routes_count": dual_rail_routes_count,
+            "active_networks": active_networks,
+            "solana_x402_enabled": solana_x402_enabled,
+            "solana_usdc_ata_initialized": solana_usdc_ata_initialized,
+            "solana_usdc_ata": solana_usdc_ata,
             "receipt_verified": receipt_verified,
             "receipt_key_id": receipt_key_id,
             "receipt_signer_pubkey": receipt_signer_pubkey,
@@ -487,6 +625,8 @@ def load_latest_snapshot(conn: Any) -> dict[str, Any]:
             "receipt_key_url": receipt_key_url,
             "mcp_version": neonlive_x402_info["mcp_version"],
             "mcp_registry_version": neonlive_x402_info["mcp_registry_version"],
+            "mcp_registry_servers": mcp_registry_servers,
+            "mcp_registry_ok_count": mcp_registry_ok_count,
             "manifest_url": "https://neonlive.surge.sh/api-endpoint.json",
             "mirror_manifest_url": "https://mariahlamb34-lab.github.io/api-endpoint.json",
             "base_url": api_manifest.get("base_url"),
@@ -670,15 +810,38 @@ def render_llms_txt(snap: dict[str, Any], atlas_digest: Optional[dict[str, Any]]
 
     if snap["hybrid_landmarks"]:
         nx = snap.get("neonlive_x402") or {}
+        reg_summary = ", ".join(
+            f"{s.get('server_name')}@{s.get('version') or '?'}:{s.get('status_code')}"
+            for s in (nx.get("mcp_registry_servers") or [])
+        )
         lines.extend([
             "",
             "## Hybrid L402 + x402 v2 MCP Landmarks",
-            f"- neonlive-x402 status: api_version={nx.get('api_version')} | routes_count={nx.get('routes_count')} | paid_routes_402={nx.get('paid_routes_402')}/{nx.get('routes_count')} | receipt_verified={str(bool(nx.get('receipt_verified'))).lower()} | receipt_key_id={nx.get('receipt_key_id')} | mcp_registry_version={nx.get('mcp_registry_version')}",
+            f"- neonlive-x402 status: api_version={nx.get('api_version')} | routes_count={nx.get('routes_count')} | paid_routes_402={nx.get('paid_routes_402')}/{nx.get('routes_count')} | dual_rail_routes={nx.get('dual_rail_routes_count')}/{nx.get('routes_count')} | solana_x402_enabled={str(bool(nx.get('solana_x402_enabled'))).lower()} | solana_usdc_ata_initialized={str(bool(nx.get('solana_usdc_ata_initialized'))).lower()} | active_networks={json.dumps(nx.get('active_networks') or [])} | receipt_verified={str(bool(nx.get('receipt_verified'))).lower()} | receipt_key_id={nx.get('receipt_key_id')}",
+            f"- Official MCP Registry (`sh.surge.neonlive/*`): {nx.get('mcp_registry_ok_count', 0)}/{len(nx.get('mcp_registry_servers') or [])} active ({reg_summary})",
         ])
         for h in snap["hybrid_landmarks"]:
             rails = ", ".join((h.get("meta") or {}).get("rails") or [])
             lines.append(
                 f"- {h['name']} ({h['method']} {h['url']}): HTTP {h['status_code']} ({h['ttfb_ms']} ms) | rails: {rails}"
+            )
+
+    ls = snap.get("longitudinal_stability") or mr.get("longitudinal_stability") or {}
+    if ls:
+        pt = ls.get("payai_trend") or {}
+        mt = ls.get("mcp_trend") or {}
+        nt = ls.get("neonlive_x402") or {}
+        lines.extend([
+            "",
+            "## Longitudinal Multi-Run Stability",
+            f"- Run History: {ls.get('ok_runs')}/{ls.get('total_runs')} OK ({ls.get('ok_rate_pct')}%) across {ls.get('window_hours')}h ({ls.get('first_run_utc')} .. {ls.get('latest_run_utc')})",
+            f"- PayAI Trend: total={(pt.get('reported_total') or {}).get('first')} -> {(pt.get('reported_total') or {}).get('latest')} | hosts={(pt.get('distinct_hosts') or {}).get('first')} -> {(pt.get('distinct_hosts') or {}).get('latest')} | 402% range={pt.get('sample_402_min_pct')}%..{pt.get('sample_402_max_pct')}%",
+            f"- MCP Registry Trend: unique={(mt.get('unique_servers') or {}).get('first')} -> {(mt.get('unique_servers') or {}).get('latest')} | reachable% range={mt.get('reachable_min_pct')}%..{mt.get('reachable_max_pct')}% (mean {mt.get('reachable_mean_pct')}%)",
+            f"- neonlive-x402 Continuity: {nt.get('health_ok_runs')}/{nt.get('health_runs')} ({nt.get('health_uptime_pct')}%) /health HTTP 200 | p50 TTFB={nt.get('health_p50_ttfb_ms')} ms | receipt_verified_streak={nt.get('receipt_verified_streak')} ({nt.get('receipt_verified_runs')} total) | versions={', '.join(nt.get('versions_observed') or [])}",
+        ])
+        for rr in ls.get("nostr_relays") or []:
+            lines.append(
+                f"- Nostr Relay Continuity `{rr['relay_url']}`: {rr['ok_runs']}/{rr['total_runs']} ({rr['uptime_pct']}%) | p50 connect={rr['p50_connect_ms']} ms"
             )
 
     lines.append("")
@@ -702,7 +865,7 @@ def render_llms_txt(snap: dict[str, Any], atlas_digest: Optional[dict[str, Any]]
             "- Full BIP-340 Schnorr verification (pure stdlib): `python3 attest.py --verify-dir <dir>` (source: https://github.com/mariahlamb34-lab/neonlive/blob/main/atlas/attest.py)",
             "",
             "## Programmatic Verification API (`neonlive-x402`)",
-            f"- API Version: `{api.get('api_version')}` | Paid Routes: `{api.get('routes_count')}` (`{api.get('paid_routes_402')}/{api.get('routes_count')}` HTTP 402) | Ed25519 Receipt Verified: `{str(bool(api.get('receipt_verified'))).lower()}` (`receipt_key_id`: `{api.get('receipt_key_id')}`)",
+            f"- API Version: `{api.get('api_version')}` | Paid Routes: `{api.get('routes_count')}` (`{api.get('paid_routes_402')}/{api.get('routes_count')}` HTTP 402, `{api.get('dual_rail_routes_count')}/{api.get('routes_count')}` 2-accepts Base+Solana) | Solana x402: `{str(bool(api.get('solana_x402_enabled'))).lower()}` (`ATA`: `{api.get('solana_usdc_ata')}`) | Ed25519 Receipt Verified: `{str(bool(api.get('receipt_verified'))).lower()}` (`receipt_key_id`: `{api.get('receipt_key_id')}`)",
             f"- Live Manifest: {api['manifest_url']} (mirror: {api['mirror_manifest_url']})",
             f"- Current Endpoint Base: {api.get('base_url') or 'see api-endpoint.json'}",
             f"- Receipt Public Key (`neonlive.receipt.v1`): {api.get('receipt_key_url') or 'https://neonlive.appwrite.network/.well-known/receipt-key.json'}",
@@ -718,7 +881,7 @@ def render_llms_txt(snap: dict[str, Any], atlas_digest: Optional[dict[str, Any]]
         [
             "",
             "## Machine Consumption (`atlas.json` schema: `m2m-atlas.v1`)",
-            "- Top-level keys: `schema`, `generated_at_utc`, `run`, `summary`, `multi_run`, `findings`, `programmatic_api`, `neonlive_x402`, `nostr`, `payai_x402`, `mcp_registry`, `hybrid_landmarks`, `agent_hubs`, `history`.",
+            "- Top-level keys: `schema`, `generated_at_utc`, `run`, `summary`, `multi_run`, `longitudinal_stability`, `findings`, `programmatic_api`, `neonlive_x402`, `nostr`, `payai_x402`, `mcp_registry`, `hybrid_landmarks`, `agent_hubs`, `history`.",
             "",
         ]
     )
@@ -1179,15 +1342,43 @@ def render_html(snap: dict[str, Any], attestation_doc: Optional[dict[str, Any]] 
             f"<td class='wrap-cell'>{html.escape(desc)}"
             f"{f'<div style=\"color:var(--muted);font-size:11px;\">params: {html.escape(qps)}</div>' if qps else ''}</td></tr>"
         )
-    api_ver = api.get("api_version") or "1.1.0"
+    api_ver = api.get("api_version") or "1.2.0"
     routes_cnt = api.get("routes_count") or len(api.get("endpoints") or [])
     paid_402_cnt = api.get("paid_routes_402") or 0
+    dual_rail_cnt = api.get("dual_rail_routes_count") or 0
+    sol_enabled = bool(api.get("solana_x402_enabled"))
+    sol_ata_ok = bool(api.get("solana_usdc_ata_initialized"))
+    sol_ata = api.get("solana_usdc_ata") or "—"
+    active_nets = ", ".join(api.get("active_networks") or []) or "eip155:8453"
+    mcp_reg_srvs = api.get("mcp_registry_servers") or []
+    mcp_reg_ok = api.get("mcp_registry_ok_count") or 0
     rcpt_ok = bool(api.get("receipt_verified"))
     rcpt_key_id = api.get("receipt_key_id") or "—"
     rcpt_badge = (
         f"<span class='badge b-ok'>Ed25519 RECEIPT VERIFIED</span>"
         if rcpt_ok
         else f"<span class='badge b-bad'>Ed25519 RECEIPT UNVERIFIED</span>"
+    )
+    dual_badge = (
+        f"<span class='badge b-ok'>DUAL-RAIL BASE+SOLANA</span>"
+        if sol_enabled
+        else f"<span class='badge b-muted'>SINGLE-RAIL BASE</span>"
+    )
+    ls = snap.get("longitudinal_stability") or mr.get("longitudinal_stability") or {}
+    ls_payai = ls.get("payai_trend") or {}
+    ls_mcp = ls.get("mcp_trend") or {}
+    ls_neon = ls.get("neonlive_x402") or {}
+    ls_relay_rows = []
+    for rr in ls.get("nostr_relays") or []:
+        ls_relay_rows.append(
+            f"<div class='kv-row'><span><code>{html.escape(rr['relay_url'].replace('wss://', ''))}</code></span>"
+            f"<strong>{rr['ok_runs']}/{rr['total_runs']} ({rr['uptime_pct']}%) · {rr['p50_connect_ms'] or '—'} ms</strong></div>"
+        )
+    mcp_reg_pills = " ".join(
+        f"<span class='badge {'b-ok' if s.get('status_code') == 200 else 'b-bad'}'>"
+        f"{html.escape(str(s.get('server_name') or '').replace('sh.surge.neonlive/', ''))}@{html.escape(str(s.get('version') or '?'))}"
+        f"</span>"
+        for s in mcp_reg_srvs
     )
 
     return f"""<!DOCTYPE html>
@@ -1657,11 +1848,14 @@ def render_html(snap: dict[str, Any], attestation_doc: Optional[dict[str, Any]] 
         <div class="panel" style="margin-bottom:0;background:var(--panel-alt);">
           <div class="panel-head" style="margin-bottom:8px;">
             <h2>Programmatic Verification API (<code>neonlive-x402</code> v{html.escape(str(api_ver))})</h2>
-            <span>{rcpt_badge} <span class="badge b-402">{paid_402_cnt}/{routes_cnt} ROUTES 402</span></span>
+            <span>{rcpt_badge} {dual_badge} <span class="badge b-402">{dual_rail_cnt}/{routes_cnt} 2-ACCEPTS 402</span></span>
           </div>
           <p style="margin:0 0 8px;font-size:12.5px;">
-            Agents &amp; pipelines needing live pre-flight verification before paying or calling tools can query our {routes_cnt}-route x402-metered API (Base &amp; Solana USDC) with Ed25519 signed receipts (<code>key_id={html.escape(str(rcpt_key_id))}</code>, <code>receipt_verified={str(rcpt_ok).lower()}</code>):
+            Live {routes_cnt}-route dual-rail x402 v2 API (<code>{html.escape(active_nets)}</code> &middot; Solana ATA ready: <code>{str(sol_ata_ok).lower()}</code> <code>{html.escape(str(sol_ata[:14]))}...</code>) with Ed25519 receipts (<code>key_id={html.escape(str(rcpt_key_id))}</code>, <code>verified={str(rcpt_ok).lower()}</code>):
           </p>
+          <div style="margin-bottom:8px;font-size:11.5px;" class="mono">
+            Official MCP Registry ({mcp_reg_ok}/{len(mcp_reg_srvs)} active): {mcp_reg_pills or '—'}
+          </div>
           <div class="table-wrap" style="margin-bottom:8px;">
             <table>
               <thead><tr><th>Endpoint</th><th>Ask</th><th>Capability</th></tr></thead>
@@ -1673,6 +1867,26 @@ def render_html(snap: dict[str, Any], attestation_doc: Optional[dict[str, Any]] 
             <a href="https://mariahlamb34-lab.github.io/api-endpoint.json">GitHub Pages Mirror</a> &middot;
             <a href="https://neonlive.appwrite.network/.well-known/receipt-key.json">receipt-key.json</a>
           </div>
+        </div>
+      </div>
+      <div class="meta-strip" style="margin-top:12px;margin-bottom:0;">
+        <div class="meta-box">
+          <h3>Longitudinal Nostr Relay Uptime</h3>
+          {''.join(ls_relay_rows) or '<div class="kv-row"><span>Relays</span><strong>—</strong></div>'}
+        </div>
+        <div class="meta-box">
+          <h3>PayAI &amp; MCP Registry Trends ({ls.get('ok_runs', mr['ok_runs'])}/{ls.get('total_runs', mr['total_runs'])} OK &middot; {ls.get('ok_rate_pct', 100)}%)</h3>
+          <div class="kv-row"><span>PayAI catalog span</span><strong>{(ls_payai.get('reported_total') or {}).get('first')} &rarr; {(ls_payai.get('reported_total') or {}).get('latest')}</strong></div>
+          <div class="kv-row"><span>PayAI 402 liveness range</span><strong>{ls_payai.get('sample_402_min_pct')}% &ndash; {ls_payai.get('sample_402_max_pct')}%</strong></div>
+          <div class="kv-row"><span>MCP latest servers</span><strong>{(ls_mcp.get('unique_servers') or {}).get('first')} &rarr; {(ls_mcp.get('unique_servers') or {}).get('latest')}</strong></div>
+          <div class="kv-row"><span>MCP reachability (mean)</span><strong>{ls_mcp.get('reachable_min_pct')}% &ndash; {ls_mcp.get('reachable_max_pct')}% ({ls_mcp.get('reachable_mean_pct')}%)</strong></div>
+        </div>
+        <div class="meta-box">
+          <h3>neonlive-x402 Reliability &amp; Receipt Streak</h3>
+          <div class="kv-row"><span>/health HTTP 200 uptime</span><strong>{ls_neon.get('health_ok_runs', 0)}/{ls_neon.get('health_runs', 0)} ({ls_neon.get('health_uptime_pct') or '—'}%) &middot; p50 {ls_neon.get('health_p50_ttfb_ms') or '—'} ms</strong></div>
+          <div class="kv-row"><span>Ed25519 receipt streak</span><strong>{ls_neon.get('receipt_verified_streak', 0)} consecutive ({ls_neon.get('receipt_verified_runs', 0)} total)</strong></div>
+          <div class="kv-row"><span>Dual-rail v1.2+ runs</span><strong>{ls_neon.get('dual_rail_runs', 0)} runs</strong></div>
+          <div class="kv-row"><span>Versions observed</span><strong>{html.escape(' -> '.join(ls_neon.get('versions_observed') or []) or '—')}</strong></div>
         </div>
       </div>
     </section>
@@ -2151,6 +2365,12 @@ def render_html(snap: dict[str, Any], attestation_doc: Optional[dict[str, Any]] 
         if (m.skills_count) notes.push(`${{m.skills_count}} skills`);
         if (m.featured_tools) notes.push(`${{m.featured_tools}} featured`);
         if (m.paid_routes_count) notes.push(`${{m.paid_routes_count}} paid routes`);
+        if (m.accepts_networks_count !== undefined && m.accepts_networks_count !== null) notes.push(`${{m.accepts_networks_count}} accepts`);
+        if (m.solana_x402_enabled !== undefined) notes.push(`solana_x402=${{m.solana_x402_enabled}}`);
+        if (m.solana_usdc_ata_initialized !== undefined) notes.push(`ata_ready=${{m.solana_usdc_ata_initialized}}`);
+        if (m.server_name) notes.push(m.server_name);
+        if (m.package_type) notes.push(`pkg=${{m.package_type}}`);
+        if (m.transport) notes.push(`transport=${{m.transport}}`);
         if (m.receipt_verified !== undefined) notes.push(`receipt_verified=${{m.receipt_verified}}`);
         if (m.self_receipt_verified !== undefined) notes.push(`self_receipt_verified=${{m.self_receipt_verified}}`);
         if (m.receipt_key_id) notes.push(`key=${{m.receipt_key_id}}`);
