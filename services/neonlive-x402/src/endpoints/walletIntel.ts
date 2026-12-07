@@ -2,6 +2,7 @@ import {
   BASE_NETWORK_CAIP2,
   BASE_RPC_URLS,
   BASE_USDC_ADDRESS,
+  sanitizeQueryScalar,
   SOLANA_NETWORK_CAIP2,
   SOLANA_RPC_URLS,
   SOLANA_USDC_MINT,
@@ -346,8 +347,8 @@ async function callSolanaRpcWithSlot<T>(
 }
 
 export async function analyzeWalletIntel(chainRaw?: string, addressRaw?: string) {
-  const chain = (chainRaw || "").trim().toLowerCase();
-  const addressInput = (addressRaw || "").trim();
+  const chain = sanitizeQueryScalar(chainRaw).toLowerCase();
+  const addressInput = sanitizeQueryScalar(addressRaw);
 
   if (chain !== "base" && chain !== "solana") {
     throw new InputValidationError(

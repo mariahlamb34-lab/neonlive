@@ -86,7 +86,7 @@ sync_live_url() {
       schema: "neonlive.x402.endpoint.v1",
       service: "neonlive-x402",
       name: "NeonLive Agent Intelligence API",
-      version: "1.1.0",
+      version: "1.1.1",
       base_url: $base_url,
       mirror_tunnel_url: $mirror_url,
       updated_at: $updated_at,
@@ -116,13 +116,15 @@ sync_live_url() {
           address: $evm_wallet,
           asset: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
           symbol: "USDC",
-          decimals: 6
+          decimals: 6,
+          status: "active"
         },
         "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp": {
           address: $solana_wallet,
           asset: "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
           symbol: "USDC",
-          decimals: 6
+          decimals: 6,
+          status: "standby_ata_pending"
         }
       },
       discovery: {

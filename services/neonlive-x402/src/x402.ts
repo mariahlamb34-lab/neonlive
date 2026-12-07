@@ -13,6 +13,7 @@ import {
   EVM_WALLET,
   FACILITATOR_URL,
   getFacilitatorLiveStatus,
+  isSolanaX402Enabled,
   PAYMENTS_LOG_PATH,
   resolvePublicBaseUrl,
   SERVICE_NAME,
@@ -691,7 +692,7 @@ export async function buildPaymentRequiredResponseObj(
     },
   ];
 
-  if (live.solanaExactSupported && live.solanaFeePayer) {
+  if (isSolanaX402Enabled(live) && live.solanaFeePayer) {
     accepts.push({
       scheme: "exact",
       network: SOLANA_NETWORK_CAIP2,
@@ -897,7 +898,8 @@ export function createX402RouteHandler(
         );
       } else if (
         schemeV1 === "exact" &&
-        (netV1 === "solana" || netV1 === SOLANA_NETWORK_CAIP2)
+        (netV1 === "solana" || netV1 === SOLANA_NETWORK_CAIP2) &&
+        isSolanaX402Enabled(liveStatus)
       ) {
         canonicalRequirements = buildCanonicalV1Requirement(
           route,

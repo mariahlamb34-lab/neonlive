@@ -1,4 +1,4 @@
-import { BASE_RPC_URLS, SOLANA_RPC_URLS } from "../config.js";
+import { BASE_RPC_URLS, sanitizeQueryScalar, SOLANA_RPC_URLS } from "../config.js";
 
 export class InputValidationError extends Error {
   public readonly code: string;
@@ -255,8 +255,8 @@ function scoreToLevel(score: number): "low" | "medium" | "high" | "critical" {
 }
 
 export async function analyzeTokenRisk(chainRaw?: string, addressRaw?: string) {
-  const chain = (chainRaw || "").trim().toLowerCase();
-  const address = (addressRaw || "").trim();
+  const chain = sanitizeQueryScalar(chainRaw).toLowerCase();
+  const address = sanitizeQueryScalar(addressRaw);
 
   if (chain !== "base" && chain !== "solana") {
     throw new InputValidationError(

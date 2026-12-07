@@ -1,5 +1,6 @@
 import * as cheerio from "cheerio";
 import TurndownService from "turndown";
+import { sanitizeQueryScalar } from "../config.js";
 import { safeFetchWithRedirects } from "../ssrf.js";
 import { InputValidationError } from "./tokenRisk.js";
 
@@ -60,11 +61,12 @@ async function probeLlmsTxt(finalUrl: string): Promise<{
 }
 
 export async function extractUrlToMarkdown(rawUrl?: string) {
-  if (!rawUrl || !rawUrl.trim()) {
+  const cleanedUrl = sanitizeQueryScalar(rawUrl);
+  if (!cleanedUrl) {
     throw new InputValidationError("missing_url", "Query parameter 'url' is required");
   }
 
-  const fetched = await safeFetchWithRedirects(rawUrl.trim(), {
+  const fetched = await safeFetchWithRedirects(cleanedUrl, {
     method: "GET",
     maxRedirects: 5,
     timeoutMs: 12000,

@@ -7,7 +7,7 @@ export const SERVICE_ROOT = path.resolve(__dirname, "..");
 
 export const SERVICE_NAME = "NeonLive Agent Intelligence API";
 export const SERVICE_SLUG = "neonlive-x402";
-export const SERVICE_VERSION = "1.1.0";
+export const SERVICE_VERSION = "1.1.1";
 
 export const BIND_HOST = process.env.HOST || "127.0.0.1";
 export const BIND_PORT = Number.parseInt(process.env.PORT || "8402", 10);
@@ -48,6 +48,33 @@ export const SOLANA_RPC_URLS = [
   process.env.SOLANA_RPC_URL || "https://api.mainnet-beta.solana.com",
   "https://solana-rpc.publicnode.com",
 ];
+
+/**
+ * Strip surrounding whitespace and accidental Markdown backticks/quotes (`%60`, `'`, `"`)
+ * observed in real crawler & agent link-scrape traffic before URL/address validation.
+ */
+export function sanitizeQueryScalar(raw?: string): string {
+  if (!raw) return "";
+  return raw.trim().replace(/^[`'"]+|[`'"]+$/g, "").trim();
+}
+
+/**
+ * Gate Solana x402 `accepts` advertisement behind `ENABLE_SOLANA_X402=true` (default `false`)
+ * AND an initialized merchant USDC ATA (or `FORCE_SOLANA_X402=true` in controlled tests) so
+ * 100% of advertised 402 payment rails settle cleanly without `solana_payto_no_usdc_account` warnings.
+ */
+export function isSolanaX402Enabled(live: FacilitatorLiveStatus): boolean {
+  const rawFlag = (process.env.ENABLE_SOLANA_X402 || "").trim().toLowerCase();
+  const enabled = rawFlag === "true" || rawFlag === "1";
+  if (!enabled) return false;
+  const forceWithoutAta =
+    (process.env.FORCE_SOLANA_X402 || "").trim().toLowerCase() === "true";
+  return (
+    live.solanaExactSupported &&
+    Boolean(live.solanaFeePayer) &&
+    (live.solanaUsdcAtaInitialized || forceWithoutAta)
+  );
+}
 
 interface RuntimeStateCache {
   checkedAtMs: number;

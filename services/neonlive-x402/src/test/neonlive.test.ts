@@ -152,15 +152,52 @@ test("Free discovery & receipt-key routes return 200, v1.1.0 metadata, and crypt
 
   const wkRes = await app.request("http://localhost/.well-known/x402.json");
   assert.equal(wkRes.status, 200);
-  const wk = (await wkRes.json()) as Record<string, unknown> & { resources: unknown[] };
+  const wk = (await wkRes.json()) as Record<string, unknown> & {
+    resources: Array<{ accepts: Array<{ network: string }> }>;
+  };
   assert.equal(wk.resources.length, 5);
+  for (const resItem of wk.resources) {
+    assert.equal(resItem.accepts.length, 1);
+    assert.equal(resItem.accepts[0].network, BASE_NETWORK_CAIP2);
+  }
   assert.equal(standaloneOfflineVerify5Lines(wk), true);
 
   const agentRes = await app.request("http://localhost/.well-known/agent.json");
   assert.equal(agentRes.status, 200);
   const agentCard = (await agentRes.json()) as { version: string; skills: unknown[] };
-  assert.equal(agentCard.version, "1.1.0");
+  assert.equal(agentCard.version, SERVICE_VERSION);
   assert.equal(agentCard.skills.length, 5);
+
+  // Crawler & domain-claim hygiene routes added in v1.1.1
+  const robotsRes = await app.request("http://localhost/robots.txt");
+  assert.equal(robotsRes.status, 200);
+  assert.match(await robotsRes.text(), /Allow:\s*\//);
+
+  const favRes = await app.request("http://localhost/favicon.ico");
+  assert.equal(favRes.status, 204);
+
+  const secRes = await app.request("http://localhost/.well-known/security.txt");
+  assert.equal(secRes.status, 200);
+  assert.match(await secRes.text(), /Contact:\s*https:\/\/github\.com\//);
+
+  const a2aGetRes = await app.request("http://localhost/a2a");
+  assert.equal(a2aGetRes.status, 200);
+  assert.equal(((await a2aGetRes.json()) as { protocol: string }).protocol, "a2a");
+
+  const claimUnsetRes = await app.request("http://localhost/.well-known/lordevo-claim.json");
+  assert.equal(claimUnsetRes.status, 404);
+  process.env.LORDEVO_CLAIM_TOKEN = "lordevo_test_tok_123";
+  try {
+    const claimSetRes = await app.request("https://neonlive.appwrite.network/.well-known/lordevo-claim.json", {
+      headers: { Host: "neonlive.appwrite.network" },
+    });
+    assert.equal(claimSetRes.status, 200);
+    const claimBody = (await claimSetRes.json()) as { token: string; domain: string };
+    assert.equal(claimBody.token, "lordevo_test_tok_123");
+    assert.equal(claimBody.domain, "neonlive.appwrite.network");
+  } finally {
+    delete process.env.LORDEVO_CLAIM_TOKEN;
+  }
 
   const openApiRes = await app.request("http://localhost/openapi.json");
   assert.equal(openApiRes.status, 200);
@@ -206,20 +243,19 @@ test("Unpaid probes on all 5 paid routes (GET, HEAD, and POST) return spec-valid
 
     assert.equal(body.x402Version, 2);
     assert.equal(body.resource.url, `https://neonlive.appwrite.network${routePath}`);
-    assert.ok(Array.isArray(body.accepts) && body.accepts.length >= 1);
+    // By default (ENABLE_SOLANA_X402 unset/false), ONLY Base USDC is advertised in 402 accepts
+    // so 100% of advertised rails settle cleanly without solana_payto_no_usdc_account flags.
+    assert.equal(body.accepts.length, 1);
 
     const baseOpt = body.accepts.find((a: Record<string, string>) => a.network === BASE_NETWORK_CAIP2);
     assert.ok(baseOpt);
     assert.equal(baseOpt.payTo, EVM_WALLET);
     assert.equal(baseOpt.asset, BASE_USDC_ADDRESS);
     assert.equal(baseOpt.amount, expectedAmount);
-
-    const solOpt = body.accepts.find((a: Record<string, string>) => a.network === SOLANA_NETWORK_CAIP2);
-    if (solOpt) {
-      assert.equal(solOpt.payTo, SOLANA_WALLET);
-      assert.equal(solOpt.asset, SOLANA_USDC_MINT);
-      assert.equal(solOpt.amount, expectedAmount);
-    }
+    assert.equal(
+      body.accepts.find((a: Record<string, string>) => a.network === SOLANA_NETWORK_CAIP2),
+      undefined
+    );
 
     const bazaarValid = validateDiscoveryExtension(body.extensions.bazaar);
     assert.equal(
@@ -235,6 +271,24 @@ test("Unpaid probes on all 5 paid routes (GET, HEAD, and POST) return spec-valid
     });
     assert.equal(headRes.status, 402);
     assert.ok(headRes.headers.get("payment-required"));
+  }
+
+  // Reversible opt-in check: setting ENABLE_SOLANA_X402=true + FORCE_SOLANA_X402=true re-enables Solana accepts
+  process.env.ENABLE_SOLANA_X402 = "true";
+  process.env.FORCE_SOLANA_X402 = "true";
+  try {
+    const solEnabledRes = await app.request("https://neonlive.appwrite.network/api/v1/extract", {
+      headers: { Host: "neonlive.appwrite.network" },
+    });
+    assert.equal(solEnabledRes.status, 402);
+    const solBody = (await solEnabledRes.json()) as { accepts: Array<Record<string, string>> };
+    const solOpt = solBody.accepts.find((a) => a.network === SOLANA_NETWORK_CAIP2);
+    assert.ok(solOpt);
+    assert.equal(solOpt.payTo, SOLANA_WALLET);
+    assert.equal(solOpt.asset, SOLANA_USDC_MINT);
+  } finally {
+    delete process.env.ENABLE_SOLANA_X402;
+    delete process.env.FORCE_SOLANA_X402;
   }
 });
 
@@ -534,6 +588,13 @@ test("Live token-risk, extract, and verify-endpoint handlers work end-to-end on 
   assert.equal(extracted.http_status, 200);
   assert.match(extracted.markdown, /PayAI Documentation/);
 
+  // Stray markdown backtick sanitization (`https://...` observed in real crawler traffic)
+  const verifiedWithBacktick = await verifyAgentEndpoint(
+    "`https://neonlive.surge.sh/.well-known/nostr.json`"
+  );
+  assert.equal(verifiedWithBacktick.ok, true);
+  assert.equal(verifiedWithBacktick.http_status, 200);
+
   const verified = await verifyAgentEndpoint("https://neonlive.surge.sh/.well-known/nostr.json");
   assert.equal(verified.ok, true);
   assert.equal(verified.http_status, 200);
@@ -577,7 +638,7 @@ test("Streamable-HTTP /mcp v1.1.0 exposes 5 tools, quotes/calls POST audit-compa
     tools: unknown[];
   };
   assert.equal(getMeta.protocol, "mcp");
-  assert.equal(getMeta.serverInfo.version, "1.1.0");
+  assert.equal(getMeta.serverInfo.version, SERVICE_VERSION);
   assert.equal(getMeta.tools.length, 5);
 
   const sig = Buffer.from(

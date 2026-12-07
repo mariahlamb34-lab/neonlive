@@ -295,7 +295,7 @@ export function createMcpHandlers(app: Hono) {
             version: SERVICE_VERSION,
           },
           instructions:
-            "NeonLive Agent Intelligence MCP server (v1.1.0). Use get_x402_catalog or quote_x402_call for free x402 pricing & schemas, call_x402_endpoint with an x402 PAYMENT-SIGNATURE to run paid Base/Solana token risk, wallet intelligence, compaction boundary-fact auditing, SSRF-safe extraction, or endpoint diagnostics, and verify_execution_receipt to cryptographically verify Ed25519 receipts.",
+            `NeonLive Agent Intelligence MCP server (v${SERVICE_VERSION}). Use get_x402_catalog or quote_x402_call for free x402 pricing & schemas, call_x402_endpoint with an x402 PAYMENT-SIGNATURE (Base USDC eip155:8453 active; Solana standby upon ATA activation) to run paid token risk, wallet intelligence, compaction boundary-fact auditing, SSRF-safe extraction, or endpoint diagnostics, and verify_execution_receipt to cryptographically verify Ed25519 receipts.`,
         })
       );
     }

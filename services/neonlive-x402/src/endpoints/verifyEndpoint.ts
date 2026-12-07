@@ -1,4 +1,5 @@
 import { validateDiscoveryExtension } from "@x402/extensions/bazaar";
+import { sanitizeQueryScalar } from "../config.js";
 import {
   assertSafePublicUrl,
   inspectHttpsCertificate,
@@ -43,11 +44,11 @@ interface ParsedX402Requirement {
 }
 
 export async function verifyAgentEndpoint(rawUrl?: string) {
-  if (!rawUrl || !rawUrl.trim()) {
+  const targetUrl = sanitizeQueryScalar(rawUrl);
+  if (!targetUrl) {
     throw new InputValidationError("missing_url", "Query parameter 'url' is required");
   }
 
-  const targetUrl = rawUrl.trim();
   const initialResolution = await assertSafePublicUrl(targetUrl);
 
   const [tlsResult, mainProbe] = await Promise.all([

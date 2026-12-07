@@ -6,6 +6,7 @@ import {
   EVM_WALLET,
   FACILITATOR_URL,
   getFacilitatorLiveStatus,
+  isSolanaX402Enabled,
   PRESENCE_ENDPOINT_MANIFEST,
   PRESENCE_SITE_URL,
   resolvePublicBaseUrl,
@@ -85,7 +86,7 @@ function renderLandingHtml(baseUrl: string): string {
   </div>
 
   <div class="card">
-    <h2>Paid x402 Endpoints (USDC on Base &amp; Solana)</h2>
+    <h2>Paid x402 Endpoints (USDC on Base Mainnet)</h2>
     <table>
       <thead><tr><th>Endpoint</th><th>Price</th><th>Capability</th></tr></thead>
       <tbody>${routesRows}</tbody>
@@ -95,8 +96,8 @@ function renderLandingHtml(baseUrl: string): string {
   <div class="card">
     <h2>Payment Rails &amp; Ed25519 Receipt Signer</h2>
     <ul>
-      <li><strong>Base Mainnet (Recommended):</strong> <code>${BASE_NETWORK_CAIP2}</code> — USDC <code>${BASE_USDC_ADDRESS}</code> &rarr; <code>${EVM_WALLET}</code></li>
-      <li><strong>Solana Mainnet:</strong> <code>${SOLANA_NETWORK_CAIP2}</code> — USDC <code>${SOLANA_USDC_MINT}</code> &rarr; <code>${SOLANA_WALLET}</code></li>
+      <li><strong>Base Mainnet (Active in x402 <code>accepts</code>):</strong> <code>${BASE_NETWORK_CAIP2}</code> — USDC <code>${BASE_USDC_ADDRESS}</code> &rarr; <code>${EVM_WALLET}</code></li>
+      <li><strong>Solana Mainnet (Standby — ready upon USDC ATA activation):</strong> <code>${SOLANA_NETWORK_CAIP2}</code> — USDC <code>${SOLANA_USDC_MINT}</code> &rarr; <code>${SOLANA_WALLET}</code></li>
       <li><strong>Facilitator:</strong> <code>${FACILITATOR_URL}</code></li>
       <li><strong>Ed25519 Receipt Signer Pubkey:</strong> <code>${keyMeta.public_key_hex}</code></li>
     </ul>
@@ -145,6 +146,7 @@ function buildServiceDirectoryJson(
         decimals: 6,
         pay_to: EVM_WALLET,
         recommended: true,
+        advertised_in_402_accepts: true,
         ready: liveStatus.baseExactSupported,
       },
       {
@@ -157,10 +159,11 @@ function buildServiceDirectoryJson(
         pay_to: SOLANA_WALLET,
         fee_payer: liveStatus.solanaFeePayer,
         recommended: false,
-        ready: liveStatus.solanaExactSupported && liveStatus.solanaUsdcAtaInitialized,
-        note: liveStatus.solanaUsdcAtaInitialized
-          ? "Solana USDC ATA initialized and ready"
-          : "Use Base USDC (eip155:8453) until merchant Solana USDC ATA is initialized on-chain",
+        advertised_in_402_accepts: isSolanaX402Enabled(liveStatus),
+        ready: isSolanaX402Enabled(liveStatus),
+        note: isSolanaX402Enabled(liveStatus)
+          ? "Solana USDC ATA initialized and advertised in 402 accepts"
+          : "Standby (ready upon ATA activation; Base USDC eip155:8453 is active in 402 accepts)",
       },
     ],
     free_endpoints: [
@@ -277,6 +280,7 @@ export function createApp(
           scheme: "exact",
           asset: BASE_USDC_ADDRESS,
           pay_to: EVM_WALLET,
+          advertised_in_402_accepts: true,
           status: live.baseExactSupported ? "active" : "degraded",
           recommended: true,
         },
@@ -288,10 +292,8 @@ export function createApp(
           pay_to: SOLANA_WALLET,
           fee_payer: live.solanaFeePayer,
           solana_usdc_ata_initialized: live.solanaUsdcAtaInitialized,
-          status:
-            live.solanaExactSupported && live.solanaUsdcAtaInitialized
-              ? "active"
-              : "ata_pending_use_base",
+          advertised_in_402_accepts: isSolanaX402Enabled(live),
+          status: isSolanaX402Enabled(live) ? "active" : "standby_ata_pending",
           recommended: false,
         },
       ],
@@ -350,8 +352,8 @@ export function createApp(
 2. Sign an \`exact\` USDC authorization and retry with \`PAYMENT-SIGNATURE\` (x402 v2) or \`X-PAYMENT\` (x402 v1).
 3. Input validation & SSRF checks execute BEFORE settlement—invalid inputs return 400/403 without charging your wallet.
 4. Every 200 JSON response includes \`receipt\` (\`schema: "neonlive.receipt.v1"\`) and \`X-NeonLive-Receipt-Sig\` signed with Ed25519 key \`${keyMeta.key_id}\`, verifiable offline in 5 lines of Node or Python.
-5. Primary Recommended Network: Base Mainnet (\`${BASE_NETWORK_CAIP2}\`), USDC \`${BASE_USDC_ADDRESS}\`, payTo \`${EVM_WALLET}\`.
-6. Secondary Network: Solana Mainnet (\`${SOLANA_NETWORK_CAIP2}\`), USDC \`${SOLANA_USDC_MINT}\`, payTo \`${SOLANA_WALLET}\`.
+5. Active Settlement Network (100% settleable in \`402\` \`accepts\`): Base Mainnet (\`${BASE_NETWORK_CAIP2}\`), USDC \`${BASE_USDC_ADDRESS}\`, payTo \`${EVM_WALLET}\` ($0 gas via EIP-3009).
+6. Standby Wallet (ready upon USDC ATA activation via \`ENABLE_SOLANA_X402=true\`): Solana Mainnet (\`${SOLANA_NETWORK_CAIP2}\`), USDC \`${SOLANA_USDC_MINT}\`, payTo \`${SOLANA_WALLET}\`.
 
 ## Paid Endpoints
 
@@ -426,7 +428,7 @@ export function createApp(
             maxTimeoutSeconds: 300,
             extra: { name: "USD Coin", version: "2" },
           },
-          ...(live.solanaExactSupported && live.solanaFeePayer
+          ...(isSolanaX402Enabled(live) && live.solanaFeePayer
             ? [
                 {
                   scheme: "exact",
@@ -686,6 +688,100 @@ export function createApp(
   };
   app.get("/.well-known/agent.json", serveAgentCard);
   app.get("/.well-known/agent-card.json", serveAgentCard);
+
+  // Free: Crawler & directory hygiene routes (/robots.txt, /favicon.ico, /.well-known/security.txt)
+  app.get("/robots.txt", (c) => {
+    const reqHost = c.req.header("x-forwarded-host") || c.req.header("host");
+    const baseUrl = resolvePublicBaseUrl(reqHost);
+    c.header("Content-Type", "text/plain; charset=utf-8");
+    c.header("Cache-Control", "public, max-age=3600");
+    return c.body(
+      [
+        "User-agent: *",
+        "Allow: /",
+        "",
+        `# LLMs & x402 Discovery`,
+        `# ${baseUrl}/llms.txt`,
+        `# ${baseUrl}/.well-known/x402.json`,
+        `# ${baseUrl}/openapi.json`,
+        "",
+      ].join("\n"),
+      200
+    );
+  });
+
+  app.get("/favicon.ico", (c) => {
+    c.header("Cache-Control", "public, max-age=86400");
+    return c.body(null, 204);
+  });
+
+  app.get("/.well-known/security.txt", (c) => {
+    const reqHost = c.req.header("x-forwarded-host") || c.req.header("host");
+    const baseUrl = resolvePublicBaseUrl(reqHost);
+    c.header("Content-Type", "text/plain; charset=utf-8");
+    c.header("Cache-Control", "public, max-age=3600");
+    return c.body(
+      [
+        "Contact: https://github.com/mariahlamb34-lab/neonlive/issues",
+        `Canonical: ${baseUrl}/.well-known/security.txt`,
+        `Policy: ${baseUrl}/llms.txt`,
+        "Preferred-Languages: en",
+        "Expires: 2027-12-31T23:59:59.000Z",
+        "",
+      ].join("\n"),
+      200
+    );
+  });
+
+  // Free: Env-driven directory domain verification hooks (Lordevo & x402-trust)
+  app.get("/.well-known/lordevo-claim.json", (c) => {
+    const rawJson = (process.env.LORDEVO_CLAIM_JSON || "").trim();
+    if (rawJson) {
+      try {
+        return c.json(JSON.parse(rawJson), 200);
+      } catch {
+        // fall through to token check
+      }
+    }
+    const token = (process.env.LORDEVO_CLAIM_TOKEN || "").trim();
+    if (token) {
+      const reqHost = c.req.header("x-forwarded-host") || c.req.header("host");
+      const baseUrl = resolvePublicBaseUrl(reqHost);
+      return c.json(
+        {
+          token,
+          domain: new URL(baseUrl).hostname,
+        },
+        200
+      );
+    }
+    return c.json({ ok: false, error: "claim_not_configured" }, 404);
+  });
+
+  app.get("/.well-known/x402-trust.txt", (c) => {
+    const directive = (process.env.X402_TRUST_VERIFICATION || "").trim();
+    if (!directive) {
+      return c.text("not_configured\n", 404);
+    }
+    c.header("Content-Type", "text/plain; charset=utf-8");
+    return c.body(`${directive}\n`, 200);
+  });
+
+  // Free: GET /a2a discovery descriptor (complements POST /a2a JSON-RPC 2.0)
+  app.get("/a2a", (c) => {
+    const reqHost = c.req.header("x-forwarded-host") || c.req.header("host");
+    const baseUrl = resolvePublicBaseUrl(reqHost);
+    return c.json({
+      protocol: "a2a",
+      protocolVersion: "0.3.0",
+      name: SERVICE_NAME,
+      version: SERVICE_VERSION,
+      endpoint: `${baseUrl}/a2a`,
+      agentCardUrl: `${baseUrl}/.well-known/agent.json`,
+      transport: "JSONRPC",
+      supportedMethods: ["message/send", "SendMessage"],
+    });
+  });
 
   // Free: Minimal A2A JSON-RPC 2.0 endpoint returning discovery, pricing, and MCP/x402 invocation details
   app.post("/a2a", async (c) => {
