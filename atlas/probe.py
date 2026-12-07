@@ -30,6 +30,7 @@ from urllib.parse import urlparse
 
 import httpx
 import websockets
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import db as atlas_db  # noqa: E402
@@ -1062,6 +1063,81 @@ def summarize_probes(rows: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+def verify_neonlive_receipt(
+    response_json: dict[str, Any],
+    expected_method_path: str,
+    rk_json: dict[str, Any],
+    raw_req_body: bytes = b"",
+) -> tuple[bool, Optional[str], dict[str, Any]]:
+    """Independently verify a neonlive.receipt.v1 Ed25519 receipt against /.well-known/receipt-key.json."""
+    details: dict[str, Any] = {}
+    try:
+        pub_hex = str(rk_json.get("public_key_hex") or "").strip().lower()
+        expected_key_id = str(rk_json.get("key_id") or "").strip()
+        if len(pub_hex) != 64:
+            return False, "missing_or_invalid_receipt_key_pubkey", details
+
+        receipt = response_json.get("receipt")
+        if not isinstance(receipt, dict):
+            return False, "missing_receipt_object", details
+
+        schema = str(receipt.get("schema") or "")
+        key_id = str(receipt.get("key_id") or "")
+        signer_pubkey = str(receipt.get("signer_pubkey") or "").strip().lower()
+        endpoint = str(receipt.get("endpoint") or "")
+        timestamp = str(receipt.get("timestamp") or "")
+        req_sha = str(receipt.get("request_sha256") or "").strip().lower()
+        resp_sha = str(receipt.get("response_sha256") or "").strip().lower()
+        sig_hex = str(receipt.get("signature_ed25519") or "").strip().lower()
+
+        details = {
+            "receipt_schema": schema,
+            "receipt_key_id": key_id,
+            "receipt_signer_pubkey": signer_pubkey,
+            "receipt_endpoint": endpoint,
+            "receipt_timestamp": timestamp,
+        }
+
+        if schema != "neonlive.receipt.v1":
+            return False, f"unexpected_receipt_schema:{schema}", details
+        if expected_key_id and key_id != expected_key_id:
+            return False, f"key_id_mismatch:{key_id}!={expected_key_id}", details
+        if signer_pubkey != pub_hex:
+            return False, "signer_pubkey_mismatch", details
+
+        payload = {k: v for k, v in response_json.items() if k != "receipt"}
+        canon = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        computed_resp_sha = hashlib.sha256(canon.encode("utf-8")).hexdigest()
+        if computed_resp_sha != resp_sha:
+            return False, "response_sha256_mismatch", details
+
+        computed_req_sha = hashlib.sha256(
+            f"{expected_method_path}\n".encode("utf-8") + raw_req_body
+        ).hexdigest()
+        if computed_req_sha != req_sha:
+            return False, "request_sha256_mismatch", details
+
+        msg = "\n".join(
+            [
+                schema,
+                endpoint,
+                timestamp,
+                req_sha,
+                computed_resp_sha,
+                str(receipt.get("payment_network") or ""),
+                str(receipt.get("payment_tx") or ""),
+            ]
+        ).encode("utf-8")
+
+        pub = Ed25519PublicKey.from_public_bytes(bytes.fromhex(pub_hex))
+        pub.verify(bytes.fromhex(sig_hex), msg)
+        details["response_sha256"] = computed_resp_sha
+        details["request_sha256"] = computed_req_sha
+        return True, None, details
+    except Exception as exc:
+        return False, f"{type(exc).__name__}: {str(exc)[:180]}", details
+
+
 async def probe_hybrid_landmarks(client: httpx.AsyncClient) -> list[dict[str, Any]]:
     """Probe hybrid L402+x402 MCP + cryptographic proof landmarks (invinoveritas) and neonlive-x402 permanent endpoints."""
     rows: list[dict[str, Any]] = []
@@ -1266,32 +1342,96 @@ async def probe_hybrid_landmarks(client: httpx.AsyncClient) -> list[dict[str, An
             return []
         base = base_url.rstrip("/")
         health_u = f"{base}/health"
+        rk_u = f"{base}/.well-known/receipt-key.json"
         mcp_u = f"{base}/mcp"
         agent_u = f"{base}/.well-known/agent.json"
-        verify_u = f"{base}/api/v1/verify-endpoint?url=https://neonlive.surge.sh"
         risk_u = f"{base}/api/v1/token-risk?chain=base&address=0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"
+        wallet_u = f"{base}/api/v1/wallet-intel?chain=base&address=0x97909C29c73F373DB97219b523137895E58bEBb9"
+        audit_u = f"{base}/api/v1/audit-compaction"
+        extract_u = f"{base}/api/v1/extract?url=https://neonlive.surge.sh"
+        verify_u = f"{base}/api/v1/verify-endpoint?url=https://neonlive.surge.sh"
         reg_u = "https://registry.modelcontextprotocol.io/v0.1/servers/sh.surge.neonlive%2Fagent-intelligence/versions/latest"
-        h_pr, m_pr, a_pr, v_pr, r_pr, reg_pr = await asyncio.gather(
+
+        (
+            h_pr,
+            rk_pr,
+            m_pr,
+            a_pr,
+            r_pr,
+            w_pr,
+            ac_post_pr,
+            ac_get_pr,
+            ex_pr,
+            v_pr,
+            reg_pr,
+        ) = await asyncio.gather(
             probe_http_endpoint(client, health_u, method="GET", read_body=True, max_read_bytes=16384),
+            probe_http_endpoint(client, rk_u, method="GET", read_body=True, max_read_bytes=16384),
             probe_http_endpoint(client, mcp_u, method="GET", read_body=True, max_read_bytes=32768),
             probe_http_endpoint(client, agent_u, method="GET", read_body=True, max_read_bytes=16384),
-            probe_http_endpoint(client, verify_u, method="GET", read_body=True, max_read_bytes=16384),
             probe_http_endpoint(client, risk_u, method="GET", read_body=True, max_read_bytes=16384),
+            probe_http_endpoint(client, wallet_u, method="GET", read_body=True, max_read_bytes=16384),
+            probe_http_endpoint(
+                client,
+                audit_u,
+                method="POST",
+                json_body={"raw_events": ["tx:0xabc"], "summary": "tx:0xabc"},
+                read_body=True,
+                max_read_bytes=16384,
+            ),
+            probe_http_endpoint(client, audit_u, method="GET", read_body=False),
+            probe_http_endpoint(client, extract_u, method="GET", read_body=True, max_read_bytes=16384),
+            probe_http_endpoint(client, verify_u, method="GET", read_body=True, max_read_bytes=16384),
             probe_http_endpoint(client, reg_u, method="GET", read_body=True, max_read_bytes=16384),
         )
 
+        rk_json: dict[str, Any] = {}
+        rk_meta: dict[str, Any] = {"role": "ed25519_receipt_key", "rails": ["Ed25519 Receipt Verification"]}
+        try:
+            parsed_rk = json.loads(rk_pr["body_bytes"].decode("utf-8", errors="ignore"))
+            if isinstance(parsed_rk, dict):
+                rk_json = parsed_rk
+                rk_meta["schema"] = parsed_rk.get("schema")
+                rk_meta["algorithm"] = parsed_rk.get("algorithm")
+                rk_meta["key_id"] = parsed_rk.get("key_id")
+                rk_meta["public_key_hex"] = parsed_rk.get("public_key_hex")
+                rk_meta["version"] = parsed_rk.get("version")
+                if parsed_rk.get("receipt"):
+                    rk_ok, rk_err, _ = verify_neonlive_receipt(
+                        parsed_rk, "GET /.well-known/receipt-key.json", parsed_rk
+                    )
+                    rk_meta["self_receipt_verified"] = rk_ok
+                    if rk_err:
+                        rk_meta["self_receipt_error"] = rk_err
+        except Exception as exc:
+            rk_meta["parse_error"] = f"{type(exc).__name__}: {str(exc)[:120]}"
+
         h_meta: dict[str, Any] = {"role": "self_x402_health"}
+        receipt_verified = False
+        receipt_error: Optional[str] = None
         try:
             hd = json.loads(h_pr["body_bytes"].decode("utf-8", errors="ignore"))
             if isinstance(hd, dict):
                 h_meta["version"] = hd.get("version")
                 h_meta["status"] = hd.get("status")
                 h_meta["uptime_seconds"] = hd.get("uptime_seconds")
+                h_meta["paid_routes_count"] = hd.get("paid_routes_count")
                 fac = hd.get("facilitator") or {}
                 if isinstance(fac, dict):
                     h_meta["facilitator_reachable"] = fac.get("reachable")
-        except Exception:
-            pass
+                rs = hd.get("receipt_signing") or {}
+                if isinstance(rs, dict):
+                    h_meta["receipt_key_id"] = rs.get("key_id")
+                    h_meta["receipt_signer_pubkey"] = rs.get("signer_pubkey")
+                receipt_verified, receipt_error, receipt_details = verify_neonlive_receipt(
+                    hd, "GET /health", rk_json
+                )
+                h_meta.update(receipt_details)
+        except Exception as exc:
+            receipt_error = f"{type(exc).__name__}: {str(exc)[:120]}"
+        h_meta["receipt_verified"] = receipt_verified
+        if receipt_error:
+            h_meta["receipt_error"] = receipt_error
 
         m_meta: dict[str, Any] = {"role": "self_mcp_streamable_http", "rails": ["MCP Streamable-HTTP", "x402 USDC"]}
         try:
@@ -1300,6 +1440,9 @@ async def probe_hybrid_landmarks(client: httpx.AsyncClient) -> list[dict[str, An
                 m_meta["protocolVersion"] = md.get("protocolVersion")
                 m_meta["tool_count"] = len(md.get("tools") or [])
                 m_meta["version"] = (md.get("serverInfo") or {}).get("version")
+                rs = md.get("receiptSigning") or {}
+                if isinstance(rs, dict) and rs.get("keyId"):
+                    m_meta["receipt_key_id"] = rs.get("keyId")
         except Exception:
             pass
 
@@ -1310,6 +1453,7 @@ async def probe_hybrid_landmarks(client: httpx.AsyncClient) -> list[dict[str, An
                 a_meta["protocolVersion"] = ad.get("protocolVersion")
                 a_meta["preferredTransport"] = ad.get("preferredTransport")
                 a_meta["version"] = ad.get("version")
+                a_meta["skills_count"] = len(ad.get("skills") or [])
         except Exception:
             pass
 
@@ -1326,6 +1470,32 @@ async def probe_hybrid_landmarks(client: httpx.AsyncClient) -> list[dict[str, An
                     reg_meta["remote_url"] = rems[0].get("url")
         except Exception:
             pass
+
+        def _paid_row(name: str, url: str, method: str, pr: dict[str, Any], price_usd: str, extra_meta: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+            meta: dict[str, Any] = {
+                "role": "self_x402_api",
+                "price_usd": price_usd,
+                "rails": ["x402 v2 Base USDC", "x402 v2 Solana USDC"],
+            }
+            if extra_meta:
+                meta.update(extra_meta)
+            return {
+                "ecosystem": "hybrid_landmark",
+                "name": name,
+                "url": url,
+                "method": method,
+                "host": pr["host"],
+                "status_code": pr["status_code"],
+                "outcome": pr["outcome"],
+                "ttfb_ms": pr["ttfb_ms"],
+                "total_ms": pr["total_ms"],
+                "content_bytes": pr["content_bytes"],
+                "content_type": pr["content_type"],
+                "x402_header_present": pr["x402_header_present"],
+                "x402_payment_info": pr["x402_payment_info"],
+                "error": pr["error"],
+                "meta": meta,
+            }
 
         return [
             {
@@ -1344,6 +1514,23 @@ async def probe_hybrid_landmarks(client: httpx.AsyncClient) -> list[dict[str, An
                 "x402_payment_info": h_pr["x402_payment_info"],
                 "error": h_pr["error"],
                 "meta": h_meta,
+            },
+            {
+                "ecosystem": "hybrid_landmark",
+                "name": "neonlive-x402 /.well-known/receipt-key.json",
+                "url": rk_u,
+                "method": "GET",
+                "host": rk_pr["host"],
+                "status_code": rk_pr["status_code"],
+                "outcome": rk_pr["outcome"],
+                "ttfb_ms": rk_pr["ttfb_ms"],
+                "total_ms": rk_pr["total_ms"],
+                "content_bytes": rk_pr["content_bytes"],
+                "content_type": rk_pr["content_type"],
+                "x402_header_present": rk_pr["x402_header_present"],
+                "x402_payment_info": rk_pr["x402_payment_info"],
+                "error": rk_pr["error"],
+                "meta": rk_meta,
             },
             {
                 "ecosystem": "hybrid_landmark",
@@ -1379,40 +1566,18 @@ async def probe_hybrid_landmarks(client: httpx.AsyncClient) -> list[dict[str, An
                 "error": a_pr["error"],
                 "meta": a_meta,
             },
-            {
-                "ecosystem": "hybrid_landmark",
-                "name": "neonlive-x402 /api/v1/verify-endpoint",
-                "url": verify_u,
-                "method": "GET",
-                "host": v_pr["host"],
-                "status_code": v_pr["status_code"],
-                "outcome": v_pr["outcome"],
-                "ttfb_ms": v_pr["ttfb_ms"],
-                "total_ms": v_pr["total_ms"],
-                "content_bytes": v_pr["content_bytes"],
-                "content_type": v_pr["content_type"],
-                "x402_header_present": v_pr["x402_header_present"],
-                "x402_payment_info": v_pr["x402_payment_info"],
-                "error": v_pr["error"],
-                "meta": {"role": "self_x402_api", "price_usd": "0.005", "rails": ["x402 v2 Base USDC", "x402 v2 Solana USDC"]},
-            },
-            {
-                "ecosystem": "hybrid_landmark",
-                "name": "neonlive-x402 /api/v1/token-risk",
-                "url": risk_u,
-                "method": "GET",
-                "host": r_pr["host"],
-                "status_code": r_pr["status_code"],
-                "outcome": r_pr["outcome"],
-                "ttfb_ms": r_pr["ttfb_ms"],
-                "total_ms": r_pr["total_ms"],
-                "content_bytes": r_pr["content_bytes"],
-                "content_type": r_pr["content_type"],
-                "x402_header_present": r_pr["x402_header_present"],
-                "x402_payment_info": r_pr["x402_payment_info"],
-                "error": r_pr["error"],
-                "meta": {"role": "self_x402_api", "price_usd": "0.01", "rails": ["x402 v2 Base USDC", "x402 v2 Solana USDC"]},
-            },
+            _paid_row("neonlive-x402 /api/v1/token-risk", risk_u, "GET", r_pr, "0.01"),
+            _paid_row("neonlive-x402 /api/v1/wallet-intel", wallet_u, "GET", w_pr, "0.005"),
+            _paid_row(
+                "neonlive-x402 /api/v1/audit-compaction",
+                audit_u,
+                "POST",
+                ac_post_pr,
+                "0.005",
+                extra_meta={"get_probe_status": ac_get_pr["status_code"]},
+            ),
+            _paid_row("neonlive-x402 /api/v1/extract", extract_u, "GET", ex_pr, "0.005"),
+            _paid_row("neonlive-x402 /api/v1/verify-endpoint", verify_u, "GET", v_pr, "0.005"),
             {
                 "ecosystem": "hybrid_landmark",
                 "name": "Official MCP Registry: sh.surge.neonlive/agent-intelligence",
@@ -1546,10 +1711,40 @@ async def run_probe(db_path: Path) -> int:
     else:
         all_endpoint_probes.extend(hybrid_res)
         hy_sum = summarize_probes(hybrid_res)
+        neon_health = next((r for r in hybrid_res if r.get("name") == "neonlive-x402 /health"), None)
+        neon_mcp = next((r for r in hybrid_res if r.get("name") == "neonlive-x402 /mcp"), None)
+        neon_reg = next(
+            (r for r in hybrid_res if "sh.surge.neonlive/agent-intelligence" in (r.get("name") or "")),
+            None,
+        )
+        neon_paid = [r for r in hybrid_res if (r.get("meta") or {}).get("role") == "self_x402_api"]
+        nh_meta = (neon_health or {}).get("meta") or {}
+        nm_meta = (neon_mcp or {}).get("meta") or {}
+        nr_meta = (neon_reg or {}).get("meta") or {}
+        neon_summary = {
+            "api_version": nh_meta.get("version") or nm_meta.get("version"),
+            "routes_count": len(neon_paid),
+            "paid_routes_402": sum(1 for r in neon_paid if r.get("status_code") == 402),
+            "receipt_verified": bool(nh_meta.get("receipt_verified")),
+            "receipt_key_id": nh_meta.get("receipt_key_id"),
+            "receipt_signer_pubkey": nh_meta.get("receipt_signer_pubkey"),
+            "receipt_schema": nh_meta.get("receipt_schema"),
+            "receipt_endpoint": nh_meta.get("receipt_endpoint"),
+            "receipt_timestamp": nh_meta.get("receipt_timestamp"),
+            "mcp_version": nm_meta.get("version"),
+            "mcp_tool_count": nm_meta.get("tool_count"),
+            "mcp_registry_version": nr_meta.get("version"),
+            "mcp_registry_status": nr_meta.get("registry_status"),
+        }
+        summary["neonlive_x402"] = neon_summary
         summary["hybrid_landmarks"] = {
             "total": hy_sum["total"],
             "outcomes": hy_sum["outcomes"],
             "median_ttfb_ms": hy_sum["median_ttfb_ms"],
+            "neonlive_receipt_verified": neon_summary["receipt_verified"],
+            "neonlive_receipt_key_id": neon_summary["receipt_key_id"],
+            "neonlive_api_version": neon_summary["api_version"],
+            "neonlive_routes_count": neon_summary["routes_count"],
         }
 
     if all_endpoint_probes:

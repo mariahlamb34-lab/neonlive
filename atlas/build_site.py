@@ -389,6 +389,42 @@ def load_latest_snapshot(conn: Any) -> dict[str, Any]:
         )
 
     hy_probes = probes_by_eco["hybrid_landmark"]
+    neon_health = next((p for p in hy_probes if p.get("name") == "neonlive-x402 /health"), None)
+    neon_rk = next((p for p in hy_probes if "receipt-key.json" in (p.get("name") or "")), None)
+    neon_mcp = next((p for p in hy_probes if p.get("name") == "neonlive-x402 /mcp"), None)
+    neon_reg = next((p for p in hy_probes if "sh.surge.neonlive/agent-intelligence" in (p.get("name") or "")), None)
+    neon_paid_probes = [p for p in hy_probes if (p.get("meta") or {}).get("role") == "self_x402_api"]
+    nh_meta = (neon_health or {}).get("meta") or {}
+    nrk_meta = (neon_rk or {}).get("meta") or {}
+    nm_meta = (neon_mcp or {}).get("meta") or {}
+    nreg_meta = (neon_reg or {}).get("meta") or {}
+    neon_sum = summary.get("neonlive_x402") or {}
+    api_version = neon_sum.get("api_version") or nh_meta.get("version") or api_manifest.get("version")
+    routes_count = neon_sum.get("routes_count") or len(neon_paid_probes) or len(api_manifest.get("endpoints") or [])
+    paid_routes_402 = neon_sum.get("paid_routes_402") if neon_sum.get("paid_routes_402") is not None else sum(1 for p in neon_paid_probes if p.get("status_code") == 402)
+    receipt_verified = bool(neon_sum.get("receipt_verified") if "receipt_verified" in neon_sum else nh_meta.get("receipt_verified"))
+    receipt_key_id = neon_sum.get("receipt_key_id") or nh_meta.get("receipt_key_id") or nrk_meta.get("key_id") or (api_manifest.get("receipt_signing") or {}).get("key_id")
+    receipt_signer_pubkey = neon_sum.get("receipt_signer_pubkey") or nh_meta.get("receipt_signer_pubkey") or nrk_meta.get("public_key_hex") or (api_manifest.get("receipt_signing") or {}).get("signer_pubkey")
+    receipt_key_url = (api_manifest.get("receipt_signing") or {}).get("key_url") or (f"{(api_manifest.get('base_url') or '').rstrip('/')}/.well-known/receipt-key.json" if api_manifest.get("base_url") else None)
+    neonlive_x402_info = {
+        "service": api_manifest.get("service", "neonlive-x402"),
+        "name": api_manifest.get("name", "NeonLive Agent Intelligence API"),
+        "api_version": api_version,
+        "routes_count": routes_count,
+        "paid_routes_402": paid_routes_402,
+        "receipt_verified": receipt_verified,
+        "receipt_key_id": receipt_key_id,
+        "receipt_signer_pubkey": receipt_signer_pubkey,
+        "receipt_schema": neon_sum.get("receipt_schema") or nh_meta.get("receipt_schema") or "neonlive.receipt.v1",
+        "receipt_endpoint": neon_sum.get("receipt_endpoint") or nh_meta.get("receipt_endpoint") or "/health",
+        "receipt_timestamp": neon_sum.get("receipt_timestamp") or nh_meta.get("receipt_timestamp"),
+        "receipt_key_url": receipt_key_url,
+        "mcp_version": neon_sum.get("mcp_version") or nm_meta.get("version"),
+        "mcp_tool_count": neon_sum.get("mcp_tool_count") or nm_meta.get("tool_count"),
+        "mcp_registry_version": neon_sum.get("mcp_registry_version") or nreg_meta.get("version"),
+        "mcp_registry_status": neon_sum.get("mcp_registry_status") or nreg_meta.get("registry_status"),
+    }
+
     if hy_probes:
         inv_ok = sum(1 for p in hy_probes if "invinoveritas" in (p.get("name") or "") and p.get("status_code") == 200)
         inv_tot = sum(1 for p in hy_probes if "invinoveritas" in (p.get("name") or ""))
@@ -399,10 +435,16 @@ def load_latest_snapshot(conn: Any) -> dict[str, Any]:
         neon_402_tot = sum(1 for p in hy_probes if "neonlive-x402" in (p.get("name") or "") and "/api/v1/" in (p.get("name") or ""))
         neon_200 = sum(1 for p in hy_probes if "neonlive-x402" in (p.get("name") or "") and p.get("status_code") == 200)
         neon_200_tot = sum(1 for p in hy_probes if "neonlive-x402" in (p.get("name") or "") and "/api/v1/" not in (p.get("name") or ""))
+        rcpt_note = (
+            f"Ed25519 receipt_verified={str(receipt_verified).lower()} (key_id={receipt_key_id})"
+            if receipt_key_id
+            else f"Ed25519 receipt_verified={str(receipt_verified).lower()}"
+        )
         findings.append(
             f"Hybrid L402 + x402 v2 & proof landmarks: invinoveritas returned {inv_ok}/{inv_tot} HTTP 200 "
-            f"(MCP, server-card, x402.json, /verify-proof{ledger_note}); neonlive-x402 ({api_manifest.get('base_url')}) "
-            f"returned {neon_200}/{neon_200_tot} HTTP 200 on discovery (/health, /mcp, agent.json) and {neon_402}/{neon_402_tot} live HTTP 402."
+            f"(MCP, server-card, x402.json, /verify-proof{ledger_note}); neonlive-x402 v{api_version} ({api_manifest.get('base_url')}) "
+            f"returned {neon_200}/{neon_200_tot} HTTP 200 on discovery (/health, receipt-key.json, /mcp, agent.json), "
+            f"{neon_402}/{neon_402_tot} live HTTP 402 paid routes, and {rcpt_note}."
         )
 
     if "agent_hubs" in summary:
@@ -435,11 +477,22 @@ def load_latest_snapshot(conn: Any) -> dict[str, Any]:
         "programmatic_api": {
             "service": api_manifest.get("service", "neonlive-x402"),
             "name": api_manifest.get("name", "NeonLive Agent Intelligence API"),
+            "api_version": api_version,
+            "routes_count": routes_count,
+            "paid_routes_402": paid_routes_402,
+            "receipt_verified": receipt_verified,
+            "receipt_key_id": receipt_key_id,
+            "receipt_signer_pubkey": receipt_signer_pubkey,
+            "receipt_schema": neonlive_x402_info["receipt_schema"],
+            "receipt_key_url": receipt_key_url,
+            "mcp_version": neonlive_x402_info["mcp_version"],
+            "mcp_registry_version": neonlive_x402_info["mcp_registry_version"],
             "manifest_url": "https://neonlive.surge.sh/api-endpoint.json",
             "mirror_manifest_url": "https://mariahlamb34-lab.github.io/api-endpoint.json",
             "base_url": api_manifest.get("base_url"),
             "endpoints": api_manifest.get("endpoints", []),
         },
+        "neonlive_x402": neonlive_x402_info,
         "nostr": {
             "relays": relays,
             "dvm_or_agent_count": sum(1 for d in dvms if d["is_dvm_or_agent"]),
@@ -616,7 +669,12 @@ def render_llms_txt(snap: dict[str, Any], atlas_digest: Optional[dict[str, Any]]
             lines.append(f"  Relay {r['relay_url']}: {st}")
 
     if snap["hybrid_landmarks"]:
-        lines.extend(["", "## Hybrid L402 + x402 v2 MCP Landmarks"])
+        nx = snap.get("neonlive_x402") or {}
+        lines.extend([
+            "",
+            "## Hybrid L402 + x402 v2 MCP Landmarks",
+            f"- neonlive-x402 status: api_version={nx.get('api_version')} | routes_count={nx.get('routes_count')} | paid_routes_402={nx.get('paid_routes_402')}/{nx.get('routes_count')} | receipt_verified={str(bool(nx.get('receipt_verified'))).lower()} | receipt_key_id={nx.get('receipt_key_id')} | mcp_registry_version={nx.get('mcp_registry_version')}",
+        ])
         for h in snap["hybrid_landmarks"]:
             rails = ", ".join((h.get("meta") or {}).get("rails") or [])
             lines.append(
@@ -644,14 +702,23 @@ def render_llms_txt(snap: dict[str, Any], atlas_digest: Optional[dict[str, Any]]
             "- Full BIP-340 Schnorr verification (pure stdlib): `python3 attest.py --verify-dir <dir>` (source: https://github.com/mariahlamb34-lab/neonlive/blob/main/atlas/attest.py)",
             "",
             "## Programmatic Verification API (`neonlive-x402`)",
+            f"- API Version: `{api.get('api_version')}` | Paid Routes: `{api.get('routes_count')}` (`{api.get('paid_routes_402')}/{api.get('routes_count')}` HTTP 402) | Ed25519 Receipt Verified: `{str(bool(api.get('receipt_verified'))).lower()}` (`receipt_key_id`: `{api.get('receipt_key_id')}`)",
             f"- Live Manifest: {api['manifest_url']} (mirror: {api['mirror_manifest_url']})",
             f"- Current Endpoint Base: {api.get('base_url') or 'see api-endpoint.json'}",
-            "- `/api/v1/verify-endpoint?url=<https_url>` ($0.005 USDC on Base / Solana via x402 v2): Live TLS, HTTP status, TTFB, `/llms.txt`, A2A, NIP-05 & x402 schema audit.",
-            "- `/api/v1/token-risk?chain=base|solana&address=<token_or_mint>` ($0.01 USDC via x402 v2): Real-time Base & Solana token/contract risk analyzer.",
-            "- `/api/v1/extract?url=<https_url>` ($0.005 USDC via x402 v2): SSRF-safe URL-to-Markdown extractor.",
+            f"- Receipt Public Key (`neonlive.receipt.v1`): {api.get('receipt_key_url') or 'https://neonlive.appwrite.network/.well-known/receipt-key.json'}",
+        ]
+    )
+    for ep in api.get("endpoints") or []:
+        m = ep.get("method", "GET")
+        p = ep.get("path", "")
+        pr = ep.get("price_usd", "?")
+        sm = ep.get("summary", "")
+        lines.append(f"- `{m} {p}` (${pr} USDC via x402 v2): {sm}")
+    lines.extend(
+        [
             "",
             "## Machine Consumption (`atlas.json` schema: `m2m-atlas.v1`)",
-            "- Top-level keys: `schema`, `generated_at_utc`, `run`, `summary`, `multi_run`, `findings`, `programmatic_api`, `nostr`, `payai_x402`, `mcp_registry`, `hybrid_landmarks`, `agent_hubs`, `history`.",
+            "- Top-level keys: `schema`, `generated_at_utc`, `run`, `summary`, `multi_run`, `findings`, `programmatic_api`, `neonlive_x402`, `nostr`, `payai_x402`, `mcp_registry`, `hybrid_landmarks`, `agent_hubs`, `history`.",
             "",
         ]
     )
@@ -1102,15 +1169,26 @@ def render_html(snap: dict[str, Any], attestation_doc: Optional[dict[str, Any]] 
     api_endpoints_html = []
     for ep in api.get("endpoints") or []:
         path = ep.get("path", "")
+        method = ep.get("method", "GET")
         price = ep.get("price_usd", "?")
         desc = ep.get("summary", "")
-        qps = ", ".join(ep.get("query_params") or [])
+        qps = ", ".join(ep.get("query_params") or ep.get("body_fields") or [])
         api_endpoints_html.append(
-            f"<tr><td><code>GET {html.escape(path)}</code></td>"
+            f"<tr><td><code>{html.escape(method)} {html.escape(path)}</code></td>"
             f"<td><span class='badge b-402'>${html.escape(str(price))} USDC</span></td>"
             f"<td class='wrap-cell'>{html.escape(desc)}"
             f"{f'<div style=\"color:var(--muted);font-size:11px;\">params: {html.escape(qps)}</div>' if qps else ''}</td></tr>"
         )
+    api_ver = api.get("api_version") or "1.1.0"
+    routes_cnt = api.get("routes_count") or len(api.get("endpoints") or [])
+    paid_402_cnt = api.get("paid_routes_402") or 0
+    rcpt_ok = bool(api.get("receipt_verified"))
+    rcpt_key_id = api.get("receipt_key_id") or "—"
+    rcpt_badge = (
+        f"<span class='badge b-ok'>Ed25519 RECEIPT VERIFIED</span>"
+        if rcpt_ok
+        else f"<span class='badge b-bad'>Ed25519 RECEIPT UNVERIFIED</span>"
+    )
 
     return f"""<!DOCTYPE html>
 <html lang="en">
@@ -1578,11 +1656,11 @@ def render_html(snap: dict[str, Any], attestation_doc: Optional[dict[str, Any]] 
         </div>
         <div class="panel" style="margin-bottom:0;background:var(--panel-alt);">
           <div class="panel-head" style="margin-bottom:8px;">
-            <h2>Programmatic Verification API (<code>neonlive-x402</code>)</h2>
-            <span class="badge b-402">LIVE x402 v2</span>
+            <h2>Programmatic Verification API (<code>neonlive-x402</code> v{html.escape(str(api_ver))})</h2>
+            <span>{rcpt_badge} <span class="badge b-402">{paid_402_cnt}/{routes_cnt} ROUTES 402</span></span>
           </div>
           <p style="margin:0 0 8px;font-size:12.5px;">
-            Agents &amp; pipelines needing live pre-flight verification before paying or calling tools can query our x402-metered API (Base &amp; Solana USDC):
+            Agents &amp; pipelines needing live pre-flight verification before paying or calling tools can query our {routes_cnt}-route x402-metered API (Base &amp; Solana USDC) with Ed25519 signed receipts (<code>key_id={html.escape(str(rcpt_key_id))}</code>, <code>receipt_verified={str(rcpt_ok).lower()}</code>):
           </p>
           <div class="table-wrap" style="margin-bottom:8px;">
             <table>
@@ -1592,7 +1670,8 @@ def render_html(snap: dict[str, Any], attestation_doc: Optional[dict[str, Any]] 
           </div>
           <div class="mono" style="font-size:11.5px;">
             Manifest: <a href="https://neonlive.surge.sh/api-endpoint.json">neonlive.surge.sh/api-endpoint.json</a> &middot;
-            <a href="https://mariahlamb34-lab.github.io/api-endpoint.json">GitHub Pages Mirror</a>
+            <a href="https://mariahlamb34-lab.github.io/api-endpoint.json">GitHub Pages Mirror</a> &middot;
+            <a href="https://neonlive.appwrite.network/.well-known/receipt-key.json">receipt-key.json</a>
           </div>
         </div>
       </div>
@@ -2069,7 +2148,13 @@ def render_html(snap: dict[str, Any], attestation_doc: Optional[dict[str, Any]] 
         if (m.version) notes.push(`v${{m.version}}`);
         if (m.protocolVersion || m.protocol) notes.push(m.protocolVersion || m.protocol);
         if (m.tool_count) notes.push(`${{m.tool_count}} tools`);
+        if (m.skills_count) notes.push(`${{m.skills_count}} skills`);
         if (m.featured_tools) notes.push(`${{m.featured_tools}} featured`);
+        if (m.paid_routes_count) notes.push(`${{m.paid_routes_count}} paid routes`);
+        if (m.receipt_verified !== undefined) notes.push(`receipt_verified=${{m.receipt_verified}}`);
+        if (m.self_receipt_verified !== undefined) notes.push(`self_receipt_verified=${{m.self_receipt_verified}}`);
+        if (m.receipt_key_id) notes.push(`key=${{m.receipt_key_id}}`);
+        if (m.get_probe_status) notes.push(`GET=${{m.get_probe_status}}`);
         if (m.schema_version) notes.push(`schema v${{m.schema_version}}`);
         if (m.ledger_count !== undefined && m.ledger_count !== null) notes.push(`${{m.ledger_count}} ledger entries`);
         if (m.mechanism) notes.push(m.mechanism);

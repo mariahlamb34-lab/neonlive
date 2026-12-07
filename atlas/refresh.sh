@@ -69,6 +69,7 @@ echo "$DEPLOY_OUT"
 if [[ -d "$GHPAGES_DIR/.git" ]]; then
   (
     flock 9
+    git -C "$GHPAGES_DIR" pull --rebase --autostash origin main
     SITE_ATLAS="$SITE_DIR/atlas"
     GH_ATLAS="$GHPAGES_DIR/atlas"
 
