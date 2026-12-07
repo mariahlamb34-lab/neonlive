@@ -9,6 +9,7 @@ import { createApp } from "../app.js";
 import {
   BASE_NETWORK_CAIP2,
   BASE_USDC_ADDRESS,
+  DEFAULT_402INDEX_VERIFY_HASH,
   DEFAULT_X402_TRUST_VERIFICATION,
   EVM_WALLET,
   SERVICE_VERSION,
@@ -1113,4 +1114,37 @@ test("Streamable-HTTP /mcp v1.3.0 exposes 6 tools, previews samples, quotes /api
   };
   assert.equal(verifyMcpBody.result.isError, false);
   assert.equal(verifyMcpBody.result.structuredContent.valid, true);
+});
+
+test("GET /.well-known/402index-verify.txt returns 200 with exact SHA-256 verification hash, text/plain content-type, and env override/disable", async () => {
+  const app = createApp();
+
+  const res = await app.request("https://neonlive.appwrite.network/.well-known/402index-verify.txt", {
+    headers: { Host: "neonlive.appwrite.network" },
+  });
+  assert.equal(res.status, 200);
+  assert.match(res.headers.get("content-type") || "", /^text\/plain/i);
+  const body = await res.text();
+  assert.equal(body, DEFAULT_402INDEX_VERIFY_HASH);
+  assert.match(body, /^[0-9a-f]{64}$/);
+
+  process.env.INDEX402_VERIFY_HASH = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+  try {
+    const overrideRes = await app.request("http://localhost/.well-known/402index-verify.txt");
+    assert.equal(overrideRes.status, 200);
+    assert.equal(
+      await overrideRes.text(),
+      "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    );
+  } finally {
+    delete process.env.INDEX402_VERIFY_HASH;
+  }
+
+  process.env.INDEX402_VERIFY_HASH = "";
+  try {
+    const disabledRes = await app.request("http://localhost/.well-known/402index-verify.txt");
+    assert.equal(disabledRes.status, 404);
+  } finally {
+    delete process.env.INDEX402_VERIFY_HASH;
+  }
 });

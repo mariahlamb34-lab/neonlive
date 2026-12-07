@@ -3,6 +3,7 @@ import { cors } from "hono/cors";
 import {
   BASE_NETWORK_CAIP2,
   BASE_USDC_ADDRESS,
+  DEFAULT_402INDEX_VERIFY_HASH,
   DEFAULT_X402_TRUST_VERIFICATION,
   EVM_WALLET,
   FACILITATOR_URL,
@@ -194,6 +195,7 @@ function buildServiceDirectoryJson(
       { method: "GET", path: "/.well-known/x402.json", description: "Machine-readable x402 & Bazaar resource manifest" },
       { method: "GET", path: "/.well-known/x402", description: "Extensionless alias for the machine-readable x402 & Bazaar resource manifest" },
       { method: "GET", path: "/.well-known/x402-trust.txt", description: "Public x402-trust.com domain ownership verification directive" },
+      { method: "GET", path: "/.well-known/402index-verify.txt", description: "Public 402index.io domain ownership verification SHA-256 hash" },
       { method: "GET", path: "/openapi.json", description: "OpenAPI 3.1.0 schema" },
       { method: "POST", path: "/mcp", description: "Streamable-HTTP MCP JSON-RPC 2.0 endpoint" },
     ],
@@ -380,6 +382,7 @@ export function createApp(
 - Ed25519 Receipt Public Key: ${baseUrl}/.well-known/receipt-key.json (${keyMeta.public_key_hex})
 - Machine x402 Manifest: ${baseUrl}/.well-known/x402.json (alias: ${baseUrl}/.well-known/x402)
 - x402-trust Verification: ${baseUrl}/.well-known/x402-trust.txt
+- 402index Verification: ${baseUrl}/.well-known/402index-verify.txt
 - OpenAPI 3.1 Spec: ${baseUrl}/openapi.json
 - Streamable-HTTP MCP: ${baseUrl}/mcp
 
@@ -558,6 +561,12 @@ export function createApp(
         "/.well-known/x402-trust.txt": {
           get: {
             summary: "Public x402-trust.com domain ownership verification directive",
+            responses: { "200": { description: "OK" } },
+          },
+        },
+        "/.well-known/402index-verify.txt": {
+          get: {
+            summary: "Public 402index.io domain ownership verification SHA-256 hash",
             responses: { "200": { description: "OK" } },
           },
         },
@@ -961,6 +970,19 @@ export function createApp(
     c.header("Content-Type", "text/plain; charset=utf-8");
     c.header("Cache-Control", "public, max-age=300");
     return c.body(`${directive}\n`, 200);
+  });
+
+  app.get("/.well-known/402index-verify.txt", (c) => {
+    const rawEnv = process.env.INDEX402_VERIFY_HASH;
+    const verifyHash = (
+      rawEnv !== undefined ? rawEnv : DEFAULT_402INDEX_VERIFY_HASH
+    ).trim();
+    if (!verifyHash) {
+      return c.text("not_configured\n", 404);
+    }
+    c.header("Content-Type", "text/plain; charset=utf-8");
+    c.header("Cache-Control", "public, max-age=300");
+    return c.body(verifyHash, 200);
   });
 
   // Free: GET /a2a discovery descriptor (complements POST /a2a JSON-RPC 2.0)

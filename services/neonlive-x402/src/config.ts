@@ -17,6 +17,14 @@ export const SERVICE_VERSION = "1.3.0";
 export const DEFAULT_X402_TRUST_VERIFICATION =
   "x402-trust-verification=v1:MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEN4p97PuZfEUq9yYoiy3e7vAAUaGbbsU8gSQlRHeOIdedDJx1gV_6EUjkoU_BhVbnHoK5QWsc5axFT0u2eIhaHQ";
 
+/**
+ * Public SHA-256 verification hash for 402index.io domain ownership verification (non-secret;
+ * raw 64-char verification_token stays strictly in host-local .identities/402index_claim.json).
+ * Can be overridden (or disabled with "") via INDEX402_VERIFY_HASH.
+ */
+export const DEFAULT_402INDEX_VERIFY_HASH =
+  "211f33ee05dc1891a9418d999ba597c9c047d56b69a63cea5e5152ebc3d0c6c6";
+
 export const BIND_HOST = process.env.HOST || "127.0.0.1";
 export const BIND_PORT = Number.parseInt(process.env.PORT || "8402", 10);
 
